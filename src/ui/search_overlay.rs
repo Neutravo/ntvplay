@@ -12,7 +12,9 @@ use gpui::{
 };
 use image::Frame;
 
+use crate::backend::library::is_safe_cover_id;
 use crate::backend::models::{PlaybackStatus, Track};
+use crate::backend::palette::decode_bounded_image;
 use crate::fonts::UI_FONT_FAMILY;
 use crate::ui::bottom_strip::format_duration;
 use crate::ui::grouping::{
@@ -36,10 +38,12 @@ pub struct CoverThumbCache {
     decode_tx: Sender<String>,
 }
 
+pub type DecodedThumb = (String, Option<Arc<RenderImage>>);
+
 impl CoverThumbCache {
-    pub fn spawn(covers_dir: PathBuf) -> (Self, Receiver<(String, Option<Arc<RenderImage>>)>) {
-        let (decode_tx, decode_rx) = async_channel::unbounded::<String>();
-        let (done_tx, done_rx) = async_channel::unbounded::<(String, Option<Arc<RenderImage>>)>();
+    pub fn spawn(covers_dir: PathBuf) -> (Self, Receiver<DecodedThumb>) {
+        let (decode_tx, decode_rx) = async_channel::bounded::<String>(64);
+        let (done_tx, done_rx) = async_channel::bounded::<DecodedThumb>(64);
 
         let _ = thread::Builder::new()
             .name("search-cover-thumbs".to_string())
@@ -54,8 +58,8 @@ impl CoverThumbCache {
 
         (
             Self {
-                entries: HashMap::new(),
-                order: VecDeque::new(),
+                entries: HashMap::with_capacity(MAX_CACHED_THUMBS),
+                order: VecDeque::with_capacity(MAX_CACHED_THUMBS),
                 in_flight: HashSet::new(),
                 pending_drops: Vec::new(),
                 decode_tx,
@@ -69,16 +73,20 @@ impl CoverThumbCache {
         if let Some(cached) = self.entries.get(cover_id) {
             return cached.clone();
         }
-        if self.in_flight.insert(cover_id.to_string()) {
-            let _ = self.decode_tx.try_send(cover_id.to_string());
+        if !self.in_flight.contains(cover_id) {
+            if self.decode_tx.try_send(cover_id.to_string()).is_ok() {
+                self.in_flight.insert(cover_id.to_string());
+            }
         }
         None
     }
 
     pub fn insert_decoded(&mut self, cover_id: String, image: Option<Arc<RenderImage>>) {
         self.in_flight.remove(&cover_id);
-        if self.entries.contains_key(&cover_id) {
-            if let Some(Some(old)) = self.entries.insert(cover_id, image) {
+        if let std::collections::hash_map::Entry::Occupied(mut occupied) =
+            self.entries.entry(cover_id.clone())
+        {
+            if let Some(old) = occupied.insert(image) {
                 self.pending_drops.push(old);
             }
             return;
@@ -103,12 +111,15 @@ impl CoverThumbCache {
     }
 }
 
-fn load_cover_thumbnail(covers_dir: &PathBuf, cover_id: &str) -> Option<Arc<RenderImage>> {
+fn load_cover_thumbnail(covers_dir: &std::path::Path, cover_id: &str) -> Option<Arc<RenderImage>> {
+    if !is_safe_cover_id(cover_id) {
+        return None;
+    }
     let path = covers_dir.join(cover_id);
     if !path.is_file() {
         return None;
     }
-    let decoded = image::open(&path).ok()?;
+    let decoded = decode_bounded_image(&path, THUMB_MAX_DIM * 2)?;
     let resized = if decoded.width() > THUMB_MAX_DIM || decoded.height() > THUMB_MAX_DIM {
         decoded.resize_to_fill(
             THUMB_MAX_DIM,
@@ -145,10 +156,7 @@ pub struct SearchOverlayState {
 }
 
 impl SearchOverlayState {
-    pub fn new(
-        tracks: Vec<Track>,
-        covers_dir: PathBuf,
-    ) -> (Self, Receiver<(String, Option<Arc<RenderImage>>)>) {
+    pub fn new(tracks: Vec<Track>, covers_dir: PathBuf) -> (Self, Receiver<DecodedThumb>) {
         let (thumbs, thumb_rx) = CoverThumbCache::spawn(covers_dir);
         let mut state = Self {
             is_open: false,
@@ -171,6 +179,11 @@ impl SearchOverlayState {
 
     pub fn update_library(&mut self, tracks: Vec<Track>) {
         self.index = LibrarySearchIndex::from_tracks(tracks);
+        self.recompute_results();
+    }
+
+    pub fn apply_library_index(&mut self, index: LibrarySearchIndex) {
+        self.index = index;
         self.recompute_results();
     }
 
@@ -288,7 +301,7 @@ impl SearchOverlayState {
             .opened_at
             .map(|t| t.elapsed().as_millis())
             .unwrap_or(0);
-        (elapsed_ms / 520) % 2 == 0
+        (elapsed_ms / 520).is_multiple_of(2)
     }
 }
 
@@ -402,15 +415,16 @@ pub fn handle_search_key_down(
         _ => {}
     }
 
-    // Printable character entry (letters, digits, spaces, accents, symbols)
-    if !ctrl_or_meta && !ks.modifiers.alt {
+    // Printable character entry (letters, digits, spaces, accents, Option/AltGr symbols like @, #, €)
+    let allow_char = !ks.modifiers.platform && (!ks.modifiers.control || ks.modifiers.alt);
+    if allow_char {
         let typed = if let Some(ref kc) = ks.key_char {
             if !kc.is_empty() && !kc.chars().all(|c| c.is_control()) {
                 Some(kc.as_str())
             } else {
                 None
             }
-        } else if key == "space" {
+        } else if key == "space" && !ks.modifiers.control && !ks.modifiers.alt {
             Some(" ")
         } else {
             None
@@ -452,8 +466,8 @@ fn render_cover_canvas(cover: Option<Arc<RenderImage>>, radius: f32, placeholder
                     },
                 };
                 let _ = window.paint_image(
-                    draw_bounds,
                     bounds,
+                    draw_bounds,
                     Corners::all(px(radius)),
                     0.0,
                     img.clone(),
@@ -675,7 +689,7 @@ pub fn render_search_overlay(
                                 .children(BrowseTab::ALL.into_iter().map(|tab| {
                                     let is_active = tab == active_tab;
                                     let mut btn = div()
-                                        .id(format!("search-tab-{:?}", tab))
+                                        .id(("search-tab", tab as usize))
                                         .px(px(24.0))
                                         .py(px(7.0))
                                         .rounded(px(999.0))
@@ -780,7 +794,7 @@ fn render_discography_list(
             let st = view.read(cx);
             let row_opt = st.search.discography.rows.get(row_ix).cloned();
             if let Some(DiscographyRow::AlbumHeader { ref cover_id, .. }) = row_opt {
-                cover_to_fetch = cover_id.clone();
+                cover_to_fetch.clone_from(cover_id);
             }
             let sel = st.search.selected_index;
             let cur_id = st.playback.current_track.as_ref().map(|t| t.id);
@@ -829,7 +843,7 @@ fn render_discography_list(
                     format!("{track_count} tracks")
                 };
                 let play_view = view.clone();
-                let play_tracks = album_tracks.clone();
+                let play_tracks = Arc::clone(&album_tracks);
 
                 div()
                     .w_full()
@@ -853,7 +867,7 @@ fn render_discography_list(
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 cx.stop_propagation();
                                 if let Some(first) = play_tracks.first().cloned() {
-                                    let q = play_tracks.clone();
+                                    let q = Arc::clone(&play_tracks);
                                     play_view.update(cx, |this, cx| {
                                         this.play_search_selection(first, Some(q), cx);
                                     });
@@ -918,7 +932,7 @@ fn render_discography_list(
                 let dur = format_duration(track.duration_secs);
                 let click_view = view.clone();
                 let hover_view = view.clone();
-                let track_for_click = track.clone();
+                let track_for_click = Arc::clone(&track);
 
                 let mut row_btn = div()
                     .id(("discog-track", nav_idx))
@@ -942,7 +956,7 @@ fn render_discography_list(
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
-                        let tr = track_for_click.clone();
+                        let tr = Arc::clone(&track_for_click);
                         click_view.update(cx, |this, cx| {
                             this.play_search_selection(tr, None, cx);
                         });
@@ -995,7 +1009,7 @@ fn render_discography_list(
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_size(px(25.0))
-                                    .child(track.title),
+                                    .child(track.title.clone()),
                             )
                             .child(
                                 div()
@@ -1194,7 +1208,7 @@ fn render_albums_grid(
                             Some(y) => format!("{} · {y}", entry.artist_name),
                             None => entry.artist_name.clone(),
                         };
-                        let tracks_for_play = entry.album.tracks.clone();
+                        let tracks_for_play = Arc::clone(&entry.album.tracks);
                         let title_for_filter = album_title.clone();
                         let hover_view = view.clone();
                         let play_view = view.clone();
@@ -1249,7 +1263,7 @@ fn render_albums_grid(
                                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         cx.stop_propagation();
                                         if let Some(first) = tracks_for_play.first().cloned() {
-                                            let q = tracks_for_play.clone();
+                                            let q = Arc::clone(&tracks_for_play);
                                             play_view.update(cx, |this, cx| {
                                                 this.play_search_selection(first, Some(q), cx);
                                             });

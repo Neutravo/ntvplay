@@ -1,8 +1,8 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,7 +11,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
@@ -27,6 +27,11 @@ use crate::backend::dsp::{
 use crate::backend::events::{BackendEvent, EventSender};
 use crate::backend::lastfm;
 use crate::backend::models::{PlaybackState, PlaybackStatus, Track};
+
+/// Generation-tagged atomic stereo frame pushed through the SPSC ringbuffer.
+/// Pairing `(gen, l, r)` in a single slot prevents L/R channel-swap races and
+/// prevents stale buffer flushes from wiping newly loaded opening frames.
+type StereoRingFrame = (u64, f32, f32);
 
 #[allow(dead_code)]
 pub enum AudioCommand {
@@ -45,7 +50,7 @@ pub enum AudioCommand {
     SetVolume(f32),
     SetMuted(bool),
     UpdateDspSettings(AudioDspSettings),
-    RefreshTrackMetadata(Track),
+    RefreshTrackMetadata(Box<Track>),
     RefreshTracksMetadata(Vec<Track>),
     Stop,
 }
@@ -71,7 +76,7 @@ impl AudioEnergyAtomics {
 
 pub struct AudioEngine {
     cmd_tx: Sender<AudioCommand>,
-    state: Arc<Mutex<PlaybackState>>,
+    state: Arc<Mutex<Arc<PlaybackState>>>,
     dsp_settings: Arc<Mutex<AudioDspSettings>>,
     energy: AudioEnergyAtomics,
 }
@@ -86,11 +91,16 @@ impl AudioEngine {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let sanitized_dsp = initial_dsp.sanitized();
-        let initial_state = PlaybackState {
-            volume: initial_volume.clamp(0.0, 1.0),
+        let safe_vol = if initial_volume.is_finite() {
+            initial_volume.clamp(0.0, 1.0)
+        } else {
+            0.8
+        };
+        let initial_state = Arc::new(PlaybackState {
+            volume: safe_vol,
             muted: initial_muted,
             ..Default::default()
-        };
+        });
         let state = Arc::new(Mutex::new(initial_state));
         let dsp_settings = Arc::new(Mutex::new(sanitized_dsp.clone()));
         let energy = AudioEnergyAtomics {
@@ -113,7 +123,7 @@ impl AudioEngine {
                     state_clone,
                     dsp_clone,
                     energy_clone,
-                    initial_volume,
+                    safe_vol,
                     initial_muted,
                     sanitized_dsp,
                 );
@@ -135,12 +145,19 @@ impl AudioEngine {
     }
 
     pub fn get_state(&self) -> PlaybackState {
-        self.state.lock().unwrap().clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .clone()
     }
 
     #[allow(dead_code)]
     pub fn get_dsp_settings(&self) -> AudioDspSettings {
-        self.dsp_settings.lock().unwrap().clone()
+        self.dsp_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn energy_atomics(&self) -> AudioEnergyAtomics {
@@ -152,41 +169,70 @@ struct SharedAudioControls {
     volume_bits: AtomicU32,
     muted: AtomicBool,
     paused: AtomicBool,
-    clear_flag: AtomicBool,
+    /// Monotonically incremented on seek/track-load/stop so the consumer discards stale
+    /// frames without wiping newly queued frames from the new generation.
+    active_gen: AtomicU64,
+    /// Generation most recently acknowledged by the real-time consumer callback.
+    consumer_gen: AtomicU64,
     frames_played: AtomicU64,
     eq_enabled: AtomicBool,
     eq_bands_bits: [AtomicU32; EQ_BAND_COUNT],
+    /// Seqlock counter: odd while writing, even when consistent.
     eq_version: AtomicU64,
 }
 
 impl SharedAudioControls {
     fn new(volume: f32, muted: bool, dsp: &AudioDspSettings) -> Self {
         let eq_bands_bits = std::array::from_fn(|i| AtomicU32::new(dsp.eq.bands[i].to_bits()));
+        let safe_vol = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.8
+        };
         Self {
-            volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
+            volume_bits: AtomicU32::new(safe_vol.to_bits()),
             muted: AtomicBool::new(muted),
             paused: AtomicBool::new(true),
-            clear_flag: AtomicBool::new(false),
+            active_gen: AtomicU64::new(0),
+            consumer_gen: AtomicU64::new(0),
             frames_played: AtomicU64::new(0),
-            eq_enabled: AtomicBool::new(true),
+            eq_enabled: AtomicBool::new(dsp.eq.enabled),
             eq_bands_bits,
-            eq_version: AtomicU64::new(1),
+            // Start at even version 2 (0 means "never synced" on consumer)
+            eq_version: AtomicU64::new(2),
         }
     }
 
     fn apply_eq(&self, enabled: bool, bands: &[f32; EQ_BAND_COUNT]) {
+        // Odd = write in progress
+        self.eq_version.fetch_add(1, Ordering::Release);
+        fence(Ordering::Release);
         self.eq_enabled.store(enabled, Ordering::Relaxed);
         for (i, &g) in bands.iter().enumerate() {
             self.eq_bands_bits[i].store(g.to_bits(), Ordering::Relaxed);
         }
+        // Even = consistent snapshot published
         self.eq_version.fetch_add(1, Ordering::Release);
     }
 
-    fn read_eq(&self) -> (bool, [f32; EQ_BAND_COUNT]) {
+    /// Lock-free seqlock read. Returns `Some((version, enabled, bands))` only if a consistent
+    /// snapshot was observed with no concurrent writer; otherwise returns `None` so the
+    /// real-time audio callback never spins and simply retries on the next callback.
+    fn try_read_eq(&self, last_ver: u64) -> Option<(u64, bool, [f32; EQ_BAND_COUNT])> {
+        let v1 = self.eq_version.load(Ordering::Acquire);
+        if v1 == last_ver || !v1.is_multiple_of(2) {
+            return None;
+        }
         let enabled = self.eq_enabled.load(Ordering::Relaxed);
         let bands =
             std::array::from_fn(|i| f32::from_bits(self.eq_bands_bits[i].load(Ordering::Relaxed)));
-        (enabled, bands)
+        fence(Ordering::Acquire);
+        let v2 = self.eq_version.load(Ordering::Acquire);
+        if v1 == v2 {
+            Some((v1, enabled, bands))
+        } else {
+            None
+        }
     }
 }
 
@@ -200,6 +246,8 @@ struct ActiveDecoder {
     resample_pos: f64,
     prev_left: f32,
     prev_right: f32,
+    sample_buf: Option<(u64, SignalSpec, SampleBuffer<f32>)>,
+    scratch_stereo: Vec<f32>,
     pending_stereo: Vec<f32>,
     pending_offset: usize,
     decoded_out_frames: u64,
@@ -238,6 +286,9 @@ impl ActiveDecoder {
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
         let src_sample_rate = codec_params.sample_rate.unwrap_or(44_100);
+        if !(4_000..=768_000).contains(&src_sample_rate) {
+            return Err(format!("Unsupported audio sample rate: {src_sample_rate} Hz"));
+        }
         let src_channels = codec_params.channels.map(|c| c.count()).unwrap_or(2);
 
         let mut decoder = symphonia::default::get_codecs()
@@ -265,6 +316,8 @@ impl ActiveDecoder {
             resample_pos: 0.0,
             prev_left: 0.0,
             prev_right: 0.0,
+            sample_buf: None,
+            scratch_stereo: Vec::new(),
             pending_stereo: Vec::new(),
             pending_offset: 0,
             decoded_out_frames: 0,
@@ -341,7 +394,7 @@ impl ActiveDecoder {
 
             let spec = *decoded.spec();
             let frames = decoded.frames();
-            if frames == 0 {
+            if frames == 0 || !(4_000..=768_000).contains(&spec.rate) {
                 continue;
             }
 
@@ -349,63 +402,100 @@ impl ActiveDecoder {
             self.src_channels = ch;
             self.src_sample_rate = spec.rate;
 
-            let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+            let needed_cap = decoded.capacity() as u64;
+            let reuse = self
+                .sample_buf
+                .as_ref()
+                .is_some_and(|(cap, prev_spec, _)| *cap >= needed_cap && *prev_spec == spec);
+            if !reuse {
+                self.sample_buf = Some((needed_cap, spec, SampleBuffer::<f32>::new(needed_cap, spec)));
+            }
+            let Some((_, _, ref mut sample_buf)) = self.sample_buf else {
+                continue;
+            };
             sample_buf.copy_interleaved_ref(decoded);
             let samples = sample_buf.samples();
 
-            let mut stereo = Vec::with_capacity(frames * 2);
-            if ch == 1 {
-                for &s in samples {
-                    stereo.push(s);
-                    stereo.push(s);
-                }
-            } else {
-                for frame in samples.chunks_exact(ch) {
-                    stereo.push(frame[0]);
-                    stereo.push(frame[1]);
-                }
-            }
-
             if self.src_sample_rate == out_rate {
-                self.pending_stereo = stereo;
+                self.pending_stereo.clear();
+                self.pending_stereo.reserve(frames * 2);
+                if ch == 1 {
+                    for &s in samples {
+                        self.pending_stereo.push(s);
+                        self.pending_stereo.push(s);
+                    }
+                } else if ch == 2 {
+                    self.pending_stereo.extend_from_slice(&samples[..frames * 2]);
+                } else {
+                    for frame in samples.chunks_exact(ch) {
+                        self.pending_stereo.push(frame[0]);
+                        self.pending_stereo.push(frame[1]);
+                    }
+                }
             } else {
-                self.pending_stereo = self.resample_stereo(&stereo, out_rate);
+                self.scratch_stereo.clear();
+                self.scratch_stereo.reserve(frames * 2);
+                if ch == 1 {
+                    for &s in samples {
+                        self.scratch_stereo.push(s);
+                        self.scratch_stereo.push(s);
+                    }
+                } else if ch == 2 {
+                    self.scratch_stereo.extend_from_slice(&samples[..frames * 2]);
+                } else {
+                    for frame in samples.chunks_exact(ch) {
+                        self.scratch_stereo.push(frame[0]);
+                        self.scratch_stereo.push(frame[1]);
+                    }
+                }
+                self.resample_scratch_into_pending(out_rate);
             }
             return true;
         }
     }
 
-    fn resample_stereo(&mut self, input: &[f32], out_rate: u32) -> Vec<f32> {
-        let in_frames = input.len() / 2;
+    fn resample_scratch_into_pending(&mut self, out_rate: u32) {
+        self.pending_stereo.clear();
+        let in_frames = self.scratch_stereo.len() / 2;
         if in_frames == 0 {
-            return Vec::new();
+            return;
         }
-        let step = self.src_sample_rate as f64 / out_rate as f64;
-        let est_out = ((in_frames as f64 / step) as usize) + 4;
-        let mut out = Vec::with_capacity(est_out * 2);
+        let safe_out = out_rate.max(8_000);
+        let step = self.src_sample_rate as f64 / safe_out as f64;
+        if !step.is_finite() || step <= 0.0 {
+            return;
+        }
+        // Cap per-packet resampled frames to prevent OOM on corrupt packets
+        let max_out_frames = (in_frames.saturating_mul(64)).min(1_048_576);
+        let est_out = (((in_frames as f64 / step).ceil() as usize).saturating_add(4)).min(max_out_frames);
+        self.pending_stereo.reserve(est_out * 2);
 
-        while (self.resample_pos as usize) < in_frames {
+        let mut produced = 0usize;
+        while (self.resample_pos as usize) < in_frames && produced < max_out_frames {
             let idx = self.resample_pos as usize;
             let frac = (self.resample_pos - idx as f64) as f32;
 
             let (l0, r0) = if idx == 0 {
                 (self.prev_left, self.prev_right)
             } else {
-                (input[(idx - 1) * 2], input[(idx - 1) * 2 + 1])
+                (
+                    self.scratch_stereo[(idx - 1) * 2],
+                    self.scratch_stereo[(idx - 1) * 2 + 1],
+                )
             };
-            let l1 = input[idx * 2];
-            let r1 = input[idx * 2 + 1];
+            let l1 = self.scratch_stereo[idx * 2];
+            let r1 = self.scratch_stereo[idx * 2 + 1];
 
-            out.push(l0 + (l1 - l0) * frac);
-            out.push(r0 + (r1 - r0) * frac);
+            self.pending_stereo.push(l0 + (l1 - l0) * frac);
+            self.pending_stereo.push(r0 + (r1 - r0) * frac);
 
             self.resample_pos += step;
+            produced += 1;
         }
 
-        self.resample_pos -= in_frames as f64;
-        self.prev_left = input[(in_frames - 1) * 2];
-        self.prev_right = input[(in_frames - 1) * 2 + 1];
-        out
+        self.resample_pos = (self.resample_pos - in_frames as f64).max(0.0);
+        self.prev_left = self.scratch_stereo[(in_frames - 1) * 2];
+        self.prev_right = self.scratch_stereo[(in_frames - 1) * 2 + 1];
     }
 }
 
@@ -414,8 +504,17 @@ struct AudioOutput {
     sample_rate: u32,
 }
 
+fn probe_default_output_sample_rate() -> u32 {
+    let host = cpal::default_host();
+    host.default_output_device()
+        .and_then(|d| d.default_output_config().ok())
+        .map(|c| c.sample_rate().0)
+        .filter(|&r| (8_000..=768_000).contains(&r))
+        .unwrap_or(48_000)
+}
+
 fn setup_audio_output(
-    mut consumer: ringbuf::HeapCons<f32>,
+    mut consumer: ringbuf::HeapCons<StereoRingFrame>,
     mut viz_producer: ringbuf::HeapProd<f32>,
     controls: Arc<SharedAudioControls>,
 ) -> Result<AudioOutput, String> {
@@ -429,10 +528,17 @@ fn setup_audio_output(
 
     let sample_rate = default_config.sample_rate().0;
     let channels = default_config.channels() as usize;
+    if sample_rate == 0 || channels == 0 {
+        return Err(format!(
+            "Invalid audio output configuration: {sample_rate} Hz, {channels} channels"
+        ));
+    }
     let stream_config: StreamConfig = default_config.clone().into();
 
     let mut eq = TenBandEqualizer::new(sample_rate as f64);
     let mut last_eq_ver = 0u64;
+    let mut local_gen = 0u64;
+    let mut carried_frame: Option<StereoRingFrame> = None;
 
     let err_fn = |err| eprintln!("Audio output stream error: {err}");
 
@@ -449,6 +555,8 @@ fn setup_audio_output(
                         &controls,
                         &mut eq,
                         &mut last_eq_ver,
+                        &mut local_gen,
+                        &mut carried_frame,
                         |s| s,
                     );
                 },
@@ -468,6 +576,8 @@ fn setup_audio_output(
                         &controls,
                         &mut eq,
                         &mut last_eq_ver,
+                        &mut local_gen,
+                        &mut carried_frame,
                         |s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
                     );
                 },
@@ -487,6 +597,8 @@ fn setup_audio_output(
                         &controls,
                         &mut eq,
                         &mut last_eq_ver,
+                        &mut local_gen,
+                        &mut carried_frame,
                         |s| ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16,
                     );
                 },
@@ -511,23 +623,39 @@ fn setup_audio_output(
 fn fill_output_buffer<T: Copy>(
     data: &mut [T],
     out_channels: usize,
-    consumer: &mut ringbuf::HeapCons<f32>,
+    consumer: &mut ringbuf::HeapCons<StereoRingFrame>,
     viz_producer: &mut ringbuf::HeapProd<f32>,
     controls: &SharedAudioControls,
     eq: &mut TenBandEqualizer,
     last_eq_ver: &mut u64,
+    local_gen: &mut u64,
+    carried_frame: &mut Option<StereoRingFrame>,
     convert: impl Fn(f32) -> T,
 ) {
-    if controls.clear_flag.swap(false, Ordering::AcqRel) {
-        consumer.clear();
+    let target_gen = controls.active_gen.load(Ordering::Acquire);
+    if target_gen != *local_gen {
         eq.reset();
+        controls.frames_played.store(0, Ordering::Release);
+        *local_gen = target_gen;
+        if carried_frame.is_some_and(|(g, _, _)| g < target_gen) {
+            *carried_frame = None;
+        }
+        while carried_frame.is_none() {
+            match consumer.try_pop() {
+                Some((g, l, r)) if g >= target_gen => {
+                    *carried_frame = Some((g, l, r));
+                    break;
+                }
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        controls.consumer_gen.store(target_gen, Ordering::Release);
     }
 
-    let current_eq_ver = controls.eq_version.load(Ordering::Acquire);
-    if current_eq_ver != *last_eq_ver {
-        let (enabled, bands) = controls.read_eq();
+    if let Some((ver, enabled, bands)) = controls.try_read_eq(*last_eq_ver) {
         eq.update(enabled, &bands);
-        *last_eq_ver = current_eq_ver;
+        *last_eq_ver = ver;
     }
 
     let zero = convert(0.0);
@@ -542,10 +670,31 @@ fn fill_output_buffer<T: Copy>(
         f32::from_bits(controls.volume_bits.load(Ordering::Relaxed))
     };
 
+    let expected_gen = *local_gen;
     let mut played_now = 0u64;
     for frame in data.chunks_exact_mut(out_channels) {
-        if let (Some(raw_l), Some(raw_r)) = (consumer.try_pop(), consumer.try_pop()) {
-            let (eq_l, eq_r) = eq.process_frame(raw_l, raw_r);
+        let next_stereo = loop {
+            if let Some((g, l, r)) = carried_frame.take() {
+                if g == expected_gen {
+                    break Some((l, r));
+                }
+                continue;
+            }
+            match consumer.try_pop() {
+                Some((g, l, r)) if g == expected_gen => break Some((l, r)),
+                Some((g, l, r)) if g > expected_gen => {
+                    *carried_frame = Some((g, l, r));
+                    break None;
+                }
+                Some(_) => continue,
+                None => break None,
+            }
+        };
+
+        if let Some((raw_l, raw_r)) = next_stereo {
+            let safe_l = if raw_l.is_finite() { raw_l } else { 0.0 };
+            let safe_r = if raw_r.is_finite() { raw_r } else { 0.0 };
+            let (eq_l, eq_r) = eq.process_frame(safe_l, safe_r);
             let l_out = soft_limit(eq_l * gain);
             let r_out = soft_limit(eq_r * gain);
 
@@ -595,26 +744,115 @@ struct ScrobbleSession {
     scrobbled: bool,
 }
 
-fn spawn_now_playing(db: Arc<Database>, track: Track) {
-    thread::spawn(move || {
-        if let Ok(cfg) = db.load_lastfm_config() {
-            if !cfg.session_key.trim().is_empty() {
-                let _ = lastfm::update_now_playing(&cfg, &track);
-            }
-        }
-    });
+enum PersistJob {
+    Session {
+        volume: f32,
+        muted: bool,
+        track_id: Option<i64>,
+        position_secs: f64,
+        queue_ids: Option<Vec<i64>>,
+    },
+    Dsp(AudioDspSettings),
 }
 
-fn spawn_scrobble(events: EventSender, db: Arc<Database>, track: Track, started_ts: i64) {
-    thread::spawn(move || {
-        if let Ok(cfg) = db.load_lastfm_config() {
-            if !cfg.session_key.trim().is_empty()
-                && lastfm::scrobble_track(&cfg, &track, started_ts).is_ok()
-            {
-                let _ = events.try_send(BackendEvent::LastFmScrobbled(track.id));
+struct PendingSessionPersist {
+    volume: f32,
+    muted: bool,
+    track_id: Option<i64>,
+    position_secs: f64,
+    queue_ids: Option<Vec<i64>>,
+}
+
+fn spawn_persist_worker(db: Arc<Database>) -> Sender<PersistJob> {
+    let (tx, rx) = mpsc::channel::<PersistJob>();
+    let _ = thread::Builder::new()
+        .name("audio-persist".into())
+        .spawn(move || {
+            let mut last_saved_queue: Vec<i64> = Vec::new();
+            while let Ok(first) = rx.recv() {
+                let mut latest_session: Option<PendingSessionPersist> = None;
+                let mut latest_dsp: Option<AudioDspSettings> = None;
+
+                let mut ingest = |job: PersistJob| match job {
+                    PersistJob::Session {
+                        volume,
+                        muted,
+                        track_id,
+                        position_secs,
+                        queue_ids,
+                    } => {
+                        let merged_queue = queue_ids.or_else(|| {
+                            latest_session.as_mut().and_then(|s| s.queue_ids.take())
+                        });
+                        latest_session = Some(PendingSessionPersist {
+                            volume,
+                            muted,
+                            track_id,
+                            position_secs,
+                            queue_ids: merged_queue,
+                        });
+                    }
+                    PersistJob::Dsp(dsp) => {
+                        latest_dsp = Some(dsp);
+                    }
+                };
+
+                ingest(first);
+                // Coalesce bursts (e.g., volume/EQ drags) so SQLite writes never pile up
+                while let Ok(more) = rx.try_recv() {
+                    ingest(more);
+                }
+
+                if let Some(session) = latest_session {
+                    if let Some(q) = session.queue_ids {
+                        last_saved_queue = q;
+                    }
+                    let _ = db.save_playback_session(
+                        session.volume,
+                        session.muted,
+                        session.track_id,
+                        session.position_secs,
+                        &last_saved_queue,
+                    );
+                }
+                if let Some(dsp) = latest_dsp {
+                    let _ = db.save_dsp_settings(&dsp);
+                }
             }
-        }
-    });
+        });
+    tx
+}
+
+enum LastFmJob {
+    NowPlaying(Track),
+    Scrobble { track: Track, started_ts: i64 },
+}
+
+fn spawn_lastfm_worker(db: Arc<Database>, events: EventSender) -> SyncSender<LastFmJob> {
+    let (tx, rx) = mpsc::sync_channel::<LastFmJob>(16);
+    let _ = thread::Builder::new()
+        .name("audio-lastfm".into())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let Ok(cfg) = db.load_lastfm_config() else {
+                    continue;
+                };
+                if cfg.session_key.trim().is_empty() {
+                    continue;
+                }
+                match job {
+                    LastFmJob::NowPlaying(track) => {
+                        let _ = lastfm::update_now_playing(&cfg, &track);
+                    }
+                    LastFmJob::Scrobble { track, started_ts } => {
+                        if lastfm::scrobble_track(&cfg, &track, started_ts).is_ok() {
+                            let _ = events.try_send(BackendEvent::LastFmScrobbled(track.id));
+                        }
+                    }
+                }
+            }
+        });
+    tx
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -622,7 +860,7 @@ fn run_audio_thread(
     events: EventSender,
     db: Arc<Database>,
     cmd_rx: Receiver<AudioCommand>,
-    shared_state: Arc<Mutex<PlaybackState>>,
+    shared_state: Arc<Mutex<Arc<PlaybackState>>>,
     shared_dsp: Arc<Mutex<AudioDspSettings>>,
     energy: AudioEnergyAtomics,
     initial_volume: f32,
@@ -635,7 +873,12 @@ fn run_audio_thread(
         &dsp_settings,
     ));
 
-    let rb = HeapRb::<f32>::new(48_000 * 2 * 2 / 5);
+    let persist_tx = spawn_persist_worker(Arc::clone(&db));
+    let lastfm_tx = spawn_lastfm_worker(db, events.clone());
+
+    let probed_rate = probe_default_output_sample_rate();
+    let rb_frames = ((probed_rate as usize) * 2 / 5).max(19_200);
+    let rb = HeapRb::<StereoRingFrame>::new(rb_frames);
     let (mut producer, consumer) = rb.split();
 
     let viz_rb = HeapRb::<f32>::new(8192);
@@ -647,9 +890,13 @@ fn run_audio_thread(
         Ok(o) => (o.sample_rate, Some(o)),
         Err(err) => {
             eprintln!("Audio output unavailable: {err}");
-            let mut st = shared_state.lock().unwrap();
-            st.error = Some(err);
-            let _ = events.try_send(BackendEvent::PlaybackStateChanged(st.clone()));
+            let mut st_guard = shared_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next_st = (**st_guard).clone();
+            next_st.error = Some(err);
+            let next_arc = Arc::new(next_st);
+            *st_guard = Arc::clone(&next_arc);
+            drop(st_guard);
+            let _ = events.try_send(BackendEvent::PlaybackStateChanged(next_arc));
             (44_100, None)
         }
     };
@@ -670,6 +917,7 @@ fn run_audio_thread(
     let mut pending_transitions: VecDeque<PendingTransition> = VecDeque::new();
     let mut end_of_queue_frame: Option<u64> = None;
 
+    let mut current_gen: u64 = 0;
     let mut total_frames_pushed: u64 = 0;
     let mut track_start_frame: u64 = 0;
     let mut seek_offset_secs: f64 = 0.0;
@@ -679,16 +927,25 @@ fn run_audio_thread(
     let mut last_persist = Instant::now();
     let mut scrobble_session: Option<ScrobbleSession> = None;
 
+    let current_hw_frames = |controls: &SharedAudioControls, cur_gen: u64| -> u64 {
+        if controls.consumer_gen.load(Ordering::Acquire) == cur_gen {
+            controls.frames_played.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    };
+
     let current_position_secs = |controls: &SharedAudioControls,
+                                 cur_gen: u64,
                                  track_start_frame: u64,
                                  seek_offset_secs: f64|
      -> f64 {
-        let hw_frames = controls.frames_played.load(Ordering::Relaxed);
+        let hw_frames = current_hw_frames(controls, cur_gen);
         let delta_frames = hw_frames.saturating_sub(track_start_frame);
         seek_offset_secs + (delta_frames as f64 / out_rate as f64)
     };
 
-    let emit_and_update = |shared: &Arc<Mutex<PlaybackState>>,
+    let emit_and_update = |shared: &Arc<Mutex<Arc<PlaybackState>>>,
                            events: &EventSender,
                            energy: &AudioEnergyAtomics,
                            status: PlaybackStatus,
@@ -705,40 +962,54 @@ fn run_audio_thread(
         let duration_secs = current_track
             .as_ref()
             .map(|t| t.duration_secs)
+            .filter(|d| d.is_finite() && *d >= 0.0)
             .unwrap_or(0.0);
-        let snapshot = PlaybackState {
+        let safe_pos = if pos.is_finite() { pos } else { 0.0 };
+        let snapshot = Arc::new(PlaybackState {
             status,
             current_track,
             current_index: idx,
             queue_len: queue.len(),
             position_secs: if duration_secs > 0.0 {
-                pos.clamp(0.0, duration_secs)
+                safe_pos.clamp(0.0, duration_secs)
             } else {
-                pos.max(0.0)
+                safe_pos.max(0.0)
             },
             duration_secs,
             volume: vol,
             muted,
             error: err,
-        };
-        *shared.lock().unwrap() = snapshot.clone();
+        });
+        *shared.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&snapshot);
         let _ = events.try_send(BackendEvent::PlaybackStateChanged(snapshot));
     };
 
-    let persist_session = |db: &Arc<Database>,
+    let persist_session = |persist_tx: &Sender<PersistJob>,
                            vol: f32,
                            muted: bool,
                            queue: &[Track],
                            idx: Option<usize>,
-                           pos: f64| {
+                           pos: f64,
+                           include_queue: bool| {
         let track_id = idx.and_then(|i| queue.get(i)).map(|t| t.id);
-        let queue_ids: Vec<i64> = queue.iter().map(|t| t.id).collect();
-        let _ = db.save_playback_session(vol, muted, track_id, pos, &queue_ids);
+        let queue_ids = if include_queue {
+            Some(queue.iter().map(|t| t.id).collect())
+        } else {
+            None
+        };
+        let _ = persist_tx.send(PersistJob::Session {
+            volume: vol,
+            muted,
+            track_id,
+            position_secs: if pos.is_finite() { pos.max(0.0) } else { 0.0 },
+            queue_ids,
+        });
     };
 
     let hard_load_track = |idx: usize,
                            start_pos: f64,
                            auto_play: bool,
+                           include_queue: bool,
                            queue: &[Track],
                            current_dec: &mut Option<ActiveDecoder>,
                            current_dec_start_secs: &mut f64,
@@ -748,22 +1019,28 @@ fn run_audio_thread(
                            end_of_queue_frame: &mut Option<u64>,
                            displayed_index: &mut Option<usize>,
                            decoding_index: &mut Option<usize>,
+                           current_gen: &mut u64,
                            total_frames_pushed: &mut u64,
                            track_start_frame: &mut u64,
                            seek_offset_secs: &mut f64| {
-        controls.clear_flag.store(true, Ordering::Release);
-        controls.frames_played.store(0, Ordering::Relaxed);
+        let next_gen = controls.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        *current_gen = next_gen;
         *total_frames_pushed = 0;
         *track_start_frame = 0;
-        *seek_offset_secs = start_pos.max(0.0);
-        *current_dec_start_secs = start_pos.max(0.0);
+        let safe_start = if start_pos.is_finite() {
+            start_pos.max(0.0)
+        } else {
+            0.0
+        };
+        *seek_offset_secs = safe_start;
+        *current_dec_start_secs = safe_start;
         *preloaded_next = None;
         *preload_failed_for = None;
         pending_transitions.clear();
         *end_of_queue_frame = None;
 
         if let Some(track) = queue.get(idx) {
-            match ActiveDecoder::open(&track.path, start_pos) {
+            match ActiveDecoder::open(&track.path, safe_start) {
                 Ok(dec) => {
                     *current_dec = Some(dec);
                     *displayed_index = Some(idx);
@@ -788,7 +1065,15 @@ fn run_audio_thread(
                         muted,
                         None,
                     );
-                    persist_session(&db, vol, muted, queue, *displayed_index, *seek_offset_secs);
+                    persist_session(
+                        &persist_tx,
+                        vol,
+                        muted,
+                        queue,
+                        *displayed_index,
+                        *seek_offset_secs,
+                        include_queue,
+                    );
                 }
                 Err(e) => {
                     *current_dec = None;
@@ -824,8 +1109,14 @@ fn run_audio_thread(
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return,
                 }
+            } else if viz_silence_emitted {
+                // Fully idle (paused/stopped and visualizer decayed): sleep with 0% CPU until next command
+                match cmd_rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => return,
+                }
             } else {
-                match cmd_rx.recv_timeout(Duration::from_millis(33)) {
+                match cmd_rx.recv_timeout(Duration::from_millis(16)) {
                     Ok(c) => c,
                     Err(mpsc::RecvTimeoutError::Timeout) => break,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -849,7 +1140,7 @@ fn run_audio_thread(
                         displayed_index = None;
                         decoding_index = None;
                         controls.paused.store(true, Ordering::Relaxed);
-                        controls.clear_flag.store(true, Ordering::Release);
+                        current_gen = controls.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         let vol = f32::from_bits(controls.volume_bits.load(Ordering::Relaxed));
                         let muted = controls.muted.load(Ordering::Relaxed);
                         emit_and_update(
@@ -864,11 +1155,13 @@ fn run_audio_thread(
                             muted,
                             None,
                         );
+                        persist_session(&persist_tx, vol, muted, &queue, None, 0.0, true);
                     } else {
                         hard_load_track(
                             start_index,
                             start_position_secs,
                             auto_play,
+                            true,
                             &queue,
                             &mut current_dec,
                             &mut current_dec_start_secs,
@@ -878,6 +1171,7 @@ fn run_audio_thread(
                             &mut end_of_queue_frame,
                             &mut displayed_index,
                             &mut decoding_index,
+                            &mut current_gen,
                             &mut total_frames_pushed,
                             &mut track_start_frame,
                             &mut seek_offset_secs,
@@ -890,6 +1184,7 @@ fn run_audio_thread(
                             controls.paused.store(false, Ordering::Relaxed);
                             let pos = current_position_secs(
                                 &controls,
+                                current_gen,
                                 track_start_frame,
                                 seek_offset_secs,
                             );
@@ -907,13 +1202,22 @@ fn run_audio_thread(
                                 muted,
                                 None,
                             );
-                            persist_session(&db, vol, muted, &queue, displayed_index, pos);
+                            persist_session(
+                                &persist_tx,
+                                vol,
+                                muted,
+                                &queue,
+                                displayed_index,
+                                pos,
+                                false,
+                            );
                         }
                     } else if let Some(idx) = displayed_index {
                         hard_load_track(
                             idx,
                             0.0,
                             true,
+                            false,
                             &queue,
                             &mut current_dec,
                             &mut current_dec_start_secs,
@@ -923,6 +1227,7 @@ fn run_audio_thread(
                             &mut end_of_queue_frame,
                             &mut displayed_index,
                             &mut decoding_index,
+                            &mut current_gen,
                             &mut total_frames_pushed,
                             &mut track_start_frame,
                             &mut seek_offset_secs,
@@ -934,8 +1239,12 @@ fn run_audio_thread(
                         && !controls.paused.load(Ordering::Relaxed)
                     {
                         controls.paused.store(true, Ordering::Relaxed);
-                        let pos =
-                            current_position_secs(&controls, track_start_frame, seek_offset_secs);
+                        let pos = current_position_secs(
+                            &controls,
+                            current_gen,
+                            track_start_frame,
+                            seek_offset_secs,
+                        );
                         let vol = f32::from_bits(controls.volume_bits.load(Ordering::Relaxed));
                         let muted = controls.muted.load(Ordering::Relaxed);
                         emit_and_update(
@@ -950,15 +1259,27 @@ fn run_audio_thread(
                             muted,
                             None,
                         );
-                        persist_session(&db, vol, muted, &queue, displayed_index, pos);
+                        persist_session(
+                            &persist_tx,
+                            vol,
+                            muted,
+                            &queue,
+                            displayed_index,
+                            pos,
+                            false,
+                        );
                     }
                 }
                 AudioCommand::TogglePause => {
                     if current_dec.is_some() || end_of_queue_frame.is_some() {
                         let was_paused = controls.paused.load(Ordering::Relaxed);
                         controls.paused.store(!was_paused, Ordering::Relaxed);
-                        let pos =
-                            current_position_secs(&controls, track_start_frame, seek_offset_secs);
+                        let pos = current_position_secs(
+                            &controls,
+                            current_gen,
+                            track_start_frame,
+                            seek_offset_secs,
+                        );
                         let vol = f32::from_bits(controls.volume_bits.load(Ordering::Relaxed));
                         let muted = controls.muted.load(Ordering::Relaxed);
                         let status = if was_paused {
@@ -978,12 +1299,21 @@ fn run_audio_thread(
                             muted,
                             None,
                         );
-                        persist_session(&db, vol, muted, &queue, displayed_index, pos);
+                        persist_session(
+                            &persist_tx,
+                            vol,
+                            muted,
+                            &queue,
+                            displayed_index,
+                            pos,
+                            false,
+                        );
                     } else if let Some(idx) = displayed_index {
                         hard_load_track(
                             idx,
                             0.0,
                             true,
+                            false,
                             &queue,
                             &mut current_dec,
                             &mut current_dec_start_secs,
@@ -993,6 +1323,7 @@ fn run_audio_thread(
                             &mut end_of_queue_frame,
                             &mut displayed_index,
                             &mut decoding_index,
+                            &mut current_gen,
                             &mut total_frames_pushed,
                             &mut track_start_frame,
                             &mut seek_offset_secs,
@@ -1006,6 +1337,7 @@ fn run_audio_thread(
                                 next_idx,
                                 0.0,
                                 true,
+                                false,
                                 &queue,
                                 &mut current_dec,
                                 &mut current_dec_start_secs,
@@ -1015,6 +1347,7 @@ fn run_audio_thread(
                                 &mut end_of_queue_frame,
                                 &mut displayed_index,
                                 &mut decoding_index,
+                                &mut current_gen,
                                 &mut total_frames_pushed,
                                 &mut track_start_frame,
                                 &mut seek_offset_secs,
@@ -1024,13 +1357,18 @@ fn run_audio_thread(
                 }
                 AudioCommand::Previous => {
                     if let Some(idx) = displayed_index {
-                        let pos =
-                            current_position_secs(&controls, track_start_frame, seek_offset_secs);
+                        let pos = current_position_secs(
+                            &controls,
+                            current_gen,
+                            track_start_frame,
+                            seek_offset_secs,
+                        );
                         let target_idx = if pos > 3.0 || idx == 0 { idx } else { idx - 1 };
                         hard_load_track(
                             target_idx,
                             0.0,
                             true,
+                            false,
                             &queue,
                             &mut current_dec,
                             &mut current_dec_start_secs,
@@ -1040,20 +1378,27 @@ fn run_audio_thread(
                             &mut end_of_queue_frame,
                             &mut displayed_index,
                             &mut decoding_index,
+                            &mut current_gen,
                             &mut total_frames_pushed,
                             &mut track_start_frame,
                             &mut seek_offset_secs,
                         );
                     }
                 }
-                AudioCommand::Seek(target) => {
+                AudioCommand::Seek(raw_target) => {
+                    let target = if raw_target.is_finite() {
+                        raw_target.max(0.0)
+                    } else {
+                        0.0
+                    };
                     if let Some(idx) = displayed_index {
                         if decoding_index != Some(idx) || current_dec.is_none() {
                             let was_playing = !controls.paused.load(Ordering::Relaxed);
                             hard_load_track(
                                 idx,
-                                target.max(0.0),
+                                target,
                                 was_playing,
+                                false,
                                 &queue,
                                 &mut current_dec,
                                 &mut current_dec_start_secs,
@@ -1063,17 +1408,18 @@ fn run_audio_thread(
                                 &mut end_of_queue_frame,
                                 &mut displayed_index,
                                 &mut decoding_index,
+                                &mut current_gen,
                                 &mut total_frames_pushed,
                                 &mut track_start_frame,
                                 &mut seek_offset_secs,
                             );
                         } else if let Some(ref mut dec) = current_dec {
                             if dec.seek(target).is_ok() {
-                                controls.clear_flag.store(true, Ordering::Release);
-                                controls.frames_played.store(0, Ordering::Relaxed);
+                                current_gen =
+                                    controls.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                 total_frames_pushed = 0;
                                 track_start_frame = 0;
-                                seek_offset_secs = target.max(0.0);
+                                seek_offset_secs = target;
                                 current_dec_start_secs = seek_offset_secs;
                                 pending_transitions.clear();
                                 end_of_queue_frame = None;
@@ -1098,27 +1444,32 @@ fn run_audio_thread(
                                     None,
                                 );
                                 persist_session(
-                                    &db,
+                                    &persist_tx,
                                     vol,
                                     muted,
                                     &queue,
                                     displayed_index,
                                     seek_offset_secs,
+                                    false,
                                 );
                             }
                         }
                     }
                 }
                 AudioCommand::SetVolume(v) => {
-                    let clamped = v.clamp(0.0, 1.0);
+                    let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.8 };
                     controls
                         .volume_bits
                         .store(clamped.to_bits(), Ordering::Relaxed);
                     if clamped > 0.0 && controls.muted.load(Ordering::Relaxed) {
                         controls.muted.store(false, Ordering::Relaxed);
                     }
-                    let pos =
-                        current_position_secs(&controls, track_start_frame, seek_offset_secs);
+                    let pos = current_position_secs(
+                        &controls,
+                        current_gen,
+                        track_start_frame,
+                        seek_offset_secs,
+                    );
                     let muted = controls.muted.load(Ordering::Relaxed);
                     let status = if current_dec.is_none() && end_of_queue_frame.is_none() {
                         PlaybackStatus::Stopped
@@ -1139,12 +1490,24 @@ fn run_audio_thread(
                         muted,
                         None,
                     );
-                    persist_session(&db, clamped, muted, &queue, displayed_index, pos);
+                    persist_session(
+                        &persist_tx,
+                        clamped,
+                        muted,
+                        &queue,
+                        displayed_index,
+                        pos,
+                        false,
+                    );
                 }
                 AudioCommand::SetMuted(m) => {
                     controls.muted.store(m, Ordering::Relaxed);
-                    let pos =
-                        current_position_secs(&controls, track_start_frame, seek_offset_secs);
+                    let pos = current_position_secs(
+                        &controls,
+                        current_gen,
+                        track_start_frame,
+                        seek_offset_secs,
+                    );
                     let vol = f32::from_bits(controls.volume_bits.load(Ordering::Relaxed));
                     let status = if current_dec.is_none() && end_of_queue_frame.is_none() {
                         PlaybackStatus::Stopped
@@ -1165,25 +1528,29 @@ fn run_audio_thread(
                         m,
                         None,
                     );
-                    persist_session(&db, vol, m, &queue, displayed_index, pos);
+                    persist_session(&persist_tx, vol, m, &queue, displayed_index, pos, false);
                 }
                 AudioCommand::UpdateDspSettings(new_settings) => {
                     dsp_settings = new_settings.sanitized();
-                    *shared_dsp.lock().unwrap() = dsp_settings.clone();
-                    controls.apply_eq(true, &dsp_settings.eq.bands);
-                    let _ = db.save_dsp_settings(&dsp_settings);
+                    *shared_dsp.lock().unwrap_or_else(|e| e.into_inner()) = dsp_settings.clone();
+                    controls.apply_eq(dsp_settings.eq.enabled, &dsp_settings.eq.bands);
+                    let _ = persist_tx.send(PersistJob::Dsp(dsp_settings.clone()));
                 }
                 AudioCommand::RefreshTrackMetadata(updated_track) => {
                     let mut changed = false;
                     for item in &mut queue {
                         if item.id == updated_track.id {
-                            *item = updated_track.clone();
+                            item.clone_from(&updated_track);
                             changed = true;
                         }
                     }
                     if changed {
-                        let pos =
-                            current_position_secs(&controls, track_start_frame, seek_offset_secs);
+                        let pos = current_position_secs(
+                            &controls,
+                            current_gen,
+                            track_start_frame,
+                            seek_offset_secs,
+                        );
                         let vol = f32::from_bits(controls.volume_bits.load(Ordering::Relaxed));
                         let muted = controls.muted.load(Ordering::Relaxed);
                         let status = if current_dec.is_none() && end_of_queue_frame.is_none() {
@@ -1208,16 +1575,22 @@ fn run_audio_thread(
                     }
                 }
                 AudioCommand::RefreshTracksMetadata(updated_list) => {
+                    let by_id: HashMap<i64, &Track> =
+                        updated_list.iter().map(|t| (t.id, t)).collect();
                     let mut changed = false;
                     for item in &mut queue {
-                        if let Some(fresh) = updated_list.iter().find(|u| u.id == item.id) {
-                            *item = fresh.clone();
+                        if let Some(&fresh) = by_id.get(&item.id) {
+                            item.clone_from(fresh);
                             changed = true;
                         }
                     }
                     if changed {
-                        let pos =
-                            current_position_secs(&controls, track_start_frame, seek_offset_secs);
+                        let pos = current_position_secs(
+                            &controls,
+                            current_gen,
+                            track_start_frame,
+                            seek_offset_secs,
+                        );
                         let vol = f32::from_bits(controls.volume_bits.load(Ordering::Relaxed));
                         let muted = controls.muted.load(Ordering::Relaxed);
                         let status = if current_dec.is_none() && end_of_queue_frame.is_none() {
@@ -1249,8 +1622,7 @@ fn run_audio_thread(
                     end_of_queue_frame = None;
                     decoding_index = None;
                     controls.paused.store(true, Ordering::Relaxed);
-                    controls.clear_flag.store(true, Ordering::Release);
-                    controls.frames_played.store(0, Ordering::Relaxed);
+                    current_gen = controls.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     total_frames_pushed = 0;
                     track_start_frame = 0;
                     seek_offset_secs = 0.0;
@@ -1268,7 +1640,7 @@ fn run_audio_thread(
                         muted,
                         None,
                     );
-                    persist_session(&db, vol, muted, &queue, displayed_index, 0.0);
+                    persist_session(&persist_tx, vol, muted, &queue, displayed_index, 0.0, false);
                 }
             }
         }
@@ -1302,17 +1674,16 @@ fn run_audio_thread(
                 }
             }
 
-            while producer.vacant_len() >= 256 {
+            while producer.vacant_len() >= 128 {
                 let mut pushed_any = false;
 
                 if let Some(ref mut dec) = current_dec {
                     let mut hit_eof = false;
                     let mut frames_this_chunk = 0usize;
 
-                    while producer.vacant_len() >= 2 && frames_this_chunk < 512 {
+                    while producer.vacant_len() >= 1 && frames_this_chunk < 512 {
                         if let Some((l, r)) = dec.next_stereo_frame(out_rate) {
-                            let _ = producer.try_push(l);
-                            let _ = producer.try_push(r);
+                            let _ = producer.try_push((current_gen, l, r));
                             total_frames_pushed += 1;
                             frames_this_chunk += 1;
                             pushed_any = true;
@@ -1358,22 +1729,27 @@ fn run_audio_thread(
                 }
             }
 
-            let hw_frames = controls.frames_played.load(Ordering::Relaxed);
+            let hw_frames = current_hw_frames(&controls, current_gen);
             let mut transitioned = false;
-            while let Some(front) = pending_transitions.front() {
-                if hw_frames >= front.trigger_at_frame {
-                    let tr = pending_transitions.pop_front().unwrap();
+            while pending_transitions
+                .front()
+                .is_some_and(|front| hw_frames >= front.trigger_at_frame)
+            {
+                if let Some(tr) = pending_transitions.pop_front() {
                     displayed_index = Some(tr.new_index);
                     track_start_frame = tr.trigger_at_frame;
                     seek_offset_secs = tr.initial_track_pos_secs;
                     transitioned = true;
-                } else {
-                    break;
                 }
             }
 
             if transitioned {
-                let pos = current_position_secs(&controls, track_start_frame, seek_offset_secs);
+                let pos = current_position_secs(
+                    &controls,
+                    current_gen,
+                    track_start_frame,
+                    seek_offset_secs,
+                );
                 let vol = f32::from_bits(controls.volume_bits.load(Ordering::Relaxed));
                 let muted = controls.muted.load(Ordering::Relaxed);
                 emit_and_update(
@@ -1388,15 +1764,23 @@ fn run_audio_thread(
                     muted,
                     None,
                 );
-                persist_session(&db, vol, muted, &queue, displayed_index, pos);
+                persist_session(
+                    &persist_tx,
+                    vol,
+                    muted,
+                    &queue,
+                    displayed_index,
+                    pos,
+                    false,
+                );
                 last_emit = Instant::now();
             }
 
             if let Some(end_frame) = end_of_queue_frame {
-                if hw_frames >= end_frame || producer.occupied_len() < 64 {
+                if hw_frames >= end_frame || producer.occupied_len() < 32 {
                     end_of_queue_frame = None;
                     controls.paused.store(true, Ordering::Relaxed);
-                    controls.frames_played.store(0, Ordering::Relaxed);
+                    current_gen = controls.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
                     total_frames_pushed = 0;
                     track_start_frame = 0;
                     seek_offset_secs = 0.0;
@@ -1414,7 +1798,7 @@ fn run_audio_thread(
                         muted,
                         None,
                     );
-                    persist_session(&db, vol, muted, &queue, displayed_index, 0.0);
+                    persist_session(&persist_tx, vol, muted, &queue, displayed_index, 0.0, false);
                 }
             }
 
@@ -1422,7 +1806,12 @@ fn run_audio_thread(
                 && !controls.paused.load(Ordering::Relaxed)
             {
                 last_emit = Instant::now();
-                let pos = current_position_secs(&controls, track_start_frame, seek_offset_secs);
+                let pos = current_position_secs(
+                    &controls,
+                    current_gen,
+                    track_start_frame,
+                    seek_offset_secs,
+                );
                 let vol = f32::from_bits(controls.volume_bits.load(Ordering::Relaxed));
                 let muted = controls.muted.load(Ordering::Relaxed);
                 emit_and_update(
@@ -1440,7 +1829,15 @@ fn run_audio_thread(
 
                 if last_persist.elapsed() >= Duration::from_secs(5) {
                     last_persist = Instant::now();
-                    persist_session(&db, vol, muted, &queue, displayed_index, pos);
+                    persist_session(
+                        &persist_tx,
+                        vol,
+                        muted,
+                        &queue,
+                        displayed_index,
+                        pos,
+                        false,
+                    );
                 }
 
                 if let Some(track) = displayed_index.and_then(|i| queue.get(i)) {
@@ -1462,7 +1859,7 @@ fn run_audio_thread(
                             last_tick: now,
                             scrobbled: false,
                         });
-                        spawn_now_playing(Arc::clone(&db), track.clone());
+                        let _ = lastfm_tx.try_send(LastFmJob::NowPlaying(track.clone()));
                     } else if let Some(ref mut sess) = scrobble_session {
                         let dt = now.duration_since(sess.last_tick).as_secs_f64().min(1.0);
                         sess.last_tick = now;
@@ -1474,12 +1871,10 @@ fn run_audio_thread(
                             {
                                 if sess.accumulated_secs >= threshold {
                                     sess.scrobbled = true;
-                                    spawn_scrobble(
-                                        events.clone(),
-                                        Arc::clone(&db),
-                                        track.clone(),
-                                        sess.started_ts,
-                                    );
+                                    let _ = lastfm_tx.try_send(LastFmJob::Scrobble {
+                                        track: track.clone(),
+                                        started_ts: sess.started_ts,
+                                    });
                                 }
                             }
                         }
@@ -1490,7 +1885,7 @@ fn run_audio_thread(
             sess.last_tick = Instant::now();
         }
 
-        // Ultra-low-latency (~8ms = 125 Hz) lock-free FFT energy update for direct GPU WGSL smoke reads
+        // Ultra-low-latency (~8ms = 125 Hz) zero-allocation FFT energy update for direct GPU WGSL smoke reads
         if last_viz_emit.elapsed() >= Duration::from_millis(8) {
             last_viz_emit = Instant::now();
             let mut got_samples = false;
@@ -1500,9 +1895,9 @@ fn run_audio_thread(
             }
 
             if !controls.paused.load(Ordering::Relaxed) && got_samples {
-                let frame = analyzer.compute_frame();
+                let bands = analyzer.compute_bands();
                 viz_silence_emitted = false;
-                let (abs_bass, abs_treble) = compute_bass_treble_energy(&frame.bands);
+                let (abs_bass, abs_treble) = compute_bass_treble_energy(bands);
                 energy
                     .bass_bits
                     .store(abs_bass.to_bits(), Ordering::Relaxed);
@@ -1510,15 +1905,15 @@ fn run_audio_thread(
                     .treble_bits
                     .store(abs_treble.to_bits(), Ordering::Relaxed);
             } else if !viz_silence_emitted {
-                let frame = analyzer.decay_silence();
-                let (abs_bass, abs_treble) = compute_bass_treble_energy(&frame.bands);
+                let bands = analyzer.decay_bands();
+                let (abs_bass, abs_treble) = compute_bass_treble_energy(bands);
                 energy
                     .bass_bits
                     .store(abs_bass.to_bits(), Ordering::Relaxed);
                 energy
                     .treble_bits
                     .store(abs_treble.to_bits(), Ordering::Relaxed);
-                if frame.bands.iter().all(|&b| b <= 0.002) {
+                if bands.iter().all(|&b| b <= 0.002) {
                     energy.bass_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                     energy
                         .treble_bits

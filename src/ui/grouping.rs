@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 use crate::backend::models::Track;
 
@@ -40,12 +42,10 @@ impl BrowseTab {
 
 #[derive(Clone, Debug)]
 pub struct AlbumGroup {
-    #[allow(dead_code)]
-    pub key: String,
     pub title: String,
     pub year: Option<i32>,
     pub cover_id: Option<String>,
-    pub tracks: Vec<Track>,
+    pub tracks: Arc<[Arc<Track>]>,
 }
 
 #[derive(Clone, Debug)]
@@ -74,10 +74,10 @@ pub enum DiscographyRow {
         year: Option<i32>,
         cover_id: Option<String>,
         track_count: usize,
-        album_tracks: Vec<Track>,
+        album_tracks: Arc<[Arc<Track>]>,
     },
     TrackRow {
-        track: Track,
+        track: Arc<Track>,
         nav_idx: usize,
         is_last_in_album: bool,
     },
@@ -88,48 +88,87 @@ pub struct DiscographyLayout {
     pub rows: Vec<DiscographyRow>,
     /// O(1) mapping from navigable track index -> row index in `rows` for `scroll_to_reveal_item`.
     pub nav_to_row_ix: Vec<usize>,
-    /// Sequential flattened playback queue for Discography results.
-    pub nav_tracks: Vec<Track>,
+    /// Sequential flattened playback queue for Discography results (zero deep Track clones).
+    pub nav_tracks: Vec<Arc<Track>>,
+}
+
+fn push_lowercase(dst: &mut String, src: &str) {
+    for ch in src.chars() {
+        for lc in ch.to_lowercase() {
+            dst.push(lc);
+        }
+    }
+}
+
+fn cmp_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().flat_map(char::to_lowercase);
+    let mut bi = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ca), Some(cb)) if ca != cb => return ca.cmp(&cb),
+            (Some(_), Some(_)) => continue,
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+fn eq_trimmed_lowercase(raw: &str, needle_lower: &str) -> bool {
+    let mut ai = raw.trim().chars().flat_map(char::to_lowercase);
+    let mut bi = needle_lower.chars();
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ca), Some(cb)) if ca == cb => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 /// Precomputed lowercase search index for 0 ms instant filtering even on 10,000+ tracks.
 #[derive(Clone, Debug, Default)]
 pub struct LibrarySearchIndex {
-    tracks: Vec<Track>,
+    tracks: Vec<Arc<Track>>,
     blobs: Vec<String>,
 }
 
 impl LibrarySearchIndex {
     pub fn from_tracks(tracks: Vec<Track>) -> Self {
+        let mut arc_tracks = Vec::with_capacity(tracks.len());
         let mut blobs = Vec::with_capacity(tracks.len());
-        for t in &tracks {
+        for t in tracks {
             let mut blob = String::with_capacity(
                 t.title.len() + t.artist.len() + t.album.len() + 32,
             );
-            blob.push_str(&t.title.to_lowercase());
+            push_lowercase(&mut blob, &t.title);
             blob.push('\u{1f}');
-            blob.push_str(&t.artist.to_lowercase());
+            push_lowercase(&mut blob, &t.artist);
             blob.push('\u{1f}');
             if let Some(ref aa) = t.album_artist {
-                blob.push_str(&aa.to_lowercase());
+                push_lowercase(&mut blob, aa);
             }
             blob.push('\u{1f}');
-            blob.push_str(&t.album.to_lowercase());
+            push_lowercase(&mut blob, &t.album);
             blob.push('\u{1f}');
             if let Some(ref g) = t.genre {
-                blob.push_str(&g.to_lowercase());
+                push_lowercase(&mut blob, g);
             }
             blob.push('\u{1f}');
             if let Some(ref loc) = t.location {
-                blob.push_str(&loc.to_lowercase());
+                push_lowercase(&mut blob, loc);
             }
             blob.push('\u{1f}');
             if let Some(y) = t.year {
-                blob.push_str(&y.to_string());
+                let _ = write!(blob, "{y}");
             }
             blobs.push(blob);
+            arc_tracks.push(Arc::new(t));
         }
-        Self { tracks, blobs }
+        Self {
+            tracks: arc_tracks,
+            blobs,
+        }
     }
 
     pub fn total_tracks(&self) -> usize {
@@ -137,7 +176,7 @@ impl LibrarySearchIndex {
     }
 
     /// Mirrors SQLite `db.search_tracks` fields (title, artist, album_artist, album, genre, location, year).
-    pub fn filter(&self, query: &str) -> Vec<Track> {
+    pub fn filter(&self, query: &str) -> Vec<Arc<Track>> {
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return self.tracks.clone();
@@ -145,7 +184,7 @@ impl LibrarySearchIndex {
         let mut out = Vec::new();
         for (idx, blob) in self.blobs.iter().enumerate() {
             if blob.contains(&needle) {
-                out.push(self.tracks[idx].clone());
+                out.push(Arc::clone(&self.tracks[idx]));
             }
         }
         out
@@ -155,13 +194,20 @@ impl LibrarySearchIndex {
 /// Groups tracks strictly by Artist -> Album, sorting albums chronologically
 /// by release year (oldest to newest), tracks by disc/track number, and ranking
 /// 100% exact matches first when `query` is non-empty.
-pub fn group_tracks_by_artist_and_album(tracks: &[Track], query: &str) -> Vec<ArtistGroup> {
-    struct ArtistAcc {
-        name: String,
-        albums: HashMap<String, AlbumGroup>,
+pub fn group_tracks_by_artist_and_album(tracks: &[Arc<Track>], query: &str) -> Vec<ArtistGroup> {
+    struct AlbumAcc {
+        title: String,
+        year: Option<i32>,
+        cover_id: Option<String>,
+        tracks: Vec<Arc<Track>>,
     }
 
-    let mut artist_map: HashMap<String, ArtistAcc> = HashMap::new();
+    struct ArtistAcc {
+        name: String,
+        albums: HashMap<String, AlbumAcc>,
+    }
+
+    let mut artist_map: HashMap<String, ArtistAcc> = HashMap::with_capacity(tracks.len() / 8 + 4);
 
     for track in tracks {
         let artist_name = track
@@ -173,45 +219,43 @@ pub fn group_tracks_by_artist_and_album(tracks: &[Track], query: &str) -> Vec<Ar
                 let a = track.artist.trim();
                 if a.is_empty() { None } else { Some(a) }
             })
-            .unwrap_or("Unknown Artist")
-            .to_string();
+            .unwrap_or("Unknown Artist");
         let artist_key = artist_name.to_lowercase();
 
         let artist_entry = artist_map
-            .entry(artist_key.clone())
+            .entry(artist_key)
             .or_insert_with(|| ArtistAcc {
-                name: artist_name,
+                name: artist_name.to_string(),
                 albums: HashMap::new(),
             });
 
         let album_title = {
             let a = track.album.trim();
-            if a.is_empty() {
-                "Unknown Album".to_string()
-            } else {
-                a.to_string()
-            }
+            if a.is_empty() { "Unknown Album" } else { a }
         };
-        let year_part = track
-            .year
-            .map(|y| y.to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        let album_key = format!("{}::{}", album_title.to_lowercase(), year_part);
+        let mut album_key = String::with_capacity(album_title.len() + 10);
+        push_lowercase(&mut album_key, album_title);
+        album_key.push_str("::");
+        match track.year {
+            Some(y) => {
+                let _ = write!(album_key, "{y}");
+            }
+            None => album_key.push_str("unknown"),
+        }
 
         let album_entry = artist_entry
             .albums
-            .entry(album_key.clone())
-            .or_insert_with(|| AlbumGroup {
-                key: format!("{artist_key}::{album_key}"),
-                title: album_title,
+            .entry(album_key)
+            .or_insert_with(|| AlbumAcc {
+                title: album_title.to_string(),
                 year: track.year,
                 cover_id: track.cover_id.clone(),
                 tracks: Vec::new(),
             });
         if album_entry.cover_id.is_none() && track.cover_id.is_some() {
-            album_entry.cover_id = track.cover_id.clone();
+            album_entry.cover_id.clone_from(&track.cover_id);
         }
-        album_entry.tracks.push(track.clone());
+        album_entry.tracks.push(Arc::clone(track));
     }
 
     let normalized_query = query.trim().to_lowercase();
@@ -233,9 +277,14 @@ pub fn group_tracks_by_artist_and_album(tracks: &[Track], query: &str) -> Vec<Ar
                                 let num_b = b.track_number.unwrap_or(9999);
                                 num_a.cmp(&num_b)
                             })
-                            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                            .then_with(|| cmp_case_insensitive(&a.title, &b.title))
                     });
-                    album
+                    AlbumGroup {
+                        title: album.title,
+                        year: album.year,
+                        cover_id: album.cover_id,
+                        tracks: Arc::from(album.tracks),
+                    }
                 })
                 .collect();
 
@@ -244,7 +293,7 @@ pub fn group_tracks_by_artist_and_album(tracks: &[Track], query: &str) -> Vec<Ar
                 (Some(ya), Some(yb)) if ya != yb => ya.cmp(&yb),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
-                _ => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+                _ => cmp_case_insensitive(&a.title, &b.title),
             });
 
             let total_tracks = albums.iter().map(|al| al.tracks.len()).sum();
@@ -260,62 +309,45 @@ pub fn group_tracks_by_artist_and_album(tracks: &[Track], query: &str) -> Vec<Ar
         })
         .collect();
 
-    let match_rank = |group: &ArtistGroup| -> u8 {
-        if normalized_query.is_empty() {
-            return 3;
-        }
-        let name_lower = group.name.trim().to_lowercase();
-        // 0 = 100% exact artist match
-        if name_lower == normalized_query {
-            return 0;
-        }
-        // 1 = 100% exact album or track title/artist match within this artist
-        let has_exact_child = group.albums.iter().any(|al| {
-            al.title.trim().to_lowercase() == normalized_query
-                || al.tracks.iter().any(|tr| {
-                    tr.title.trim().to_lowercase() == normalized_query
-                        || tr.artist.trim().to_lowercase() == normalized_query
-                })
-        });
-        if has_exact_child {
-            return 1;
-        }
-        // 2 = artist name starts with the query
-        if name_lower.starts_with(&normalized_query) {
-            return 2;
-        }
-        3
-    };
-
-    artists.sort_by(|a, b| {
-        if !normalized_query.is_empty() {
-            let rd = match_rank(a).cmp(&match_rank(b));
-            if rd != std::cmp::Ordering::Equal {
-                return rd;
-            }
-        }
-        a.key.cmp(&b.key)
-    });
+    if normalized_query.is_empty() {
+        artists.sort_by(|a, b| a.key.cmp(&b.key));
+    } else {
+        let mut ranked: Vec<(u8, ArtistGroup)> = artists
+            .into_iter()
+            .map(|group| {
+                let rank = if eq_trimmed_lowercase(&group.name, &normalized_query) {
+                    // 0 = 100% exact artist match
+                    0u8
+                } else if group.albums.iter().any(|al| {
+                    eq_trimmed_lowercase(&al.title, &normalized_query)
+                        || al.tracks.iter().any(|tr| {
+                            eq_trimmed_lowercase(&tr.title, &normalized_query)
+                                || eq_trimmed_lowercase(&tr.artist, &normalized_query)
+                        })
+                }) {
+                    // 1 = 100% exact album or track title/artist match within this artist
+                    1
+                } else if group.key.starts_with(&normalized_query) {
+                    // 2 = artist name starts with the query
+                    2
+                } else {
+                    3
+                };
+                (rank, group)
+            })
+            .collect();
+        ranked.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.key.cmp(&b.key)));
+        artists = ranked.into_iter().map(|(_, g)| g).collect();
+    }
 
     artists
-}
-
-/// Flattens grouped artist/album results into a sequential playback queue.
-#[allow(dead_code)]
-pub fn flatten_groups_to_queue(groups: &[ArtistGroup]) -> Vec<Track> {
-    let mut queue = Vec::new();
-    for artist in groups {
-        for album in &artist.albums {
-            queue.extend(album.tracks.iter().cloned());
-        }
-    }
-    queue
 }
 
 /// Flattens all albums across artist groups for the `ALBUMS` tab, prioritizing
 /// 100% exact album title matches first and 100% exact artist matches second.
 pub fn flatten_albums_for_tab(groups: &[ArtistGroup], query: &str) -> Vec<FlatAlbumEntry> {
-    let mut list = Vec::new();
+    let total_albums: usize = groups.iter().map(|a| a.albums.len()).sum();
+    let mut list = Vec::with_capacity(total_albums);
     for artist in groups {
         for album in &artist.albums {
             list.push(FlatAlbumEntry {
@@ -327,16 +359,15 @@ pub fn flatten_albums_for_tab(groups: &[ArtistGroup], query: &str) -> Vec<FlatAl
 
     let q = query.trim().to_lowercase();
     if !q.is_empty() {
-        let rank = |entry: &FlatAlbumEntry| -> u8 {
-            if entry.album.title.trim().to_lowercase() == q {
-                0
-            } else if entry.artist_name.trim().to_lowercase() == q {
+        list.sort_by_cached_key(|entry| {
+            if eq_trimmed_lowercase(&entry.album.title, &q) {
+                0u8
+            } else if eq_trimmed_lowercase(&entry.artist_name, &q) {
                 1
             } else {
                 2
             }
-        };
-        list.sort_by_key(rank);
+        });
     }
 
     list
@@ -345,9 +376,11 @@ pub fn flatten_albums_for_tab(groups: &[ArtistGroup], query: &str) -> Vec<FlatAl
 /// Builds the flat virtualizable row list for the `DISCOGRAPHY` tab, ensuring
 /// every track has its own list row index for O(1) keyboard `scroll_to_reveal_item`.
 pub fn build_discography_layout(groups: &[ArtistGroup]) -> DiscographyLayout {
-    let mut rows = Vec::new();
-    let mut nav_to_row_ix = Vec::new();
-    let mut nav_tracks = Vec::new();
+    let total_albums: usize = groups.iter().map(|a| a.albums.len()).sum();
+    let total_tracks: usize = groups.iter().map(|a| a.total_tracks).sum();
+    let mut rows = Vec::with_capacity(groups.len() + total_albums + total_tracks);
+    let mut nav_to_row_ix = Vec::with_capacity(total_tracks);
+    let mut nav_tracks = Vec::with_capacity(total_tracks);
 
     for (artist_idx, artist) in groups.iter().enumerate() {
         rows.push(DiscographyRow::ArtistHeader {
@@ -361,7 +394,7 @@ pub fn build_discography_layout(groups: &[ArtistGroup]) -> DiscographyLayout {
                 year: album.year,
                 cover_id: album.cover_id.clone(),
                 track_count: album.tracks.len(),
-                album_tracks: album.tracks.clone(),
+                album_tracks: Arc::clone(&album.tracks),
             });
 
             let last_i = album.tracks.len().saturating_sub(1);
@@ -369,9 +402,9 @@ pub fn build_discography_layout(groups: &[ArtistGroup]) -> DiscographyLayout {
                 let nav_idx = nav_tracks.len();
                 let row_ix = rows.len();
                 nav_to_row_ix.push(row_ix);
-                nav_tracks.push(track.clone());
+                nav_tracks.push(Arc::clone(track));
                 rows.push(DiscographyRow::TrackRow {
-                    track: track.clone(),
+                    track: Arc::clone(track),
                     nav_idx,
                     is_last_in_album: t_idx == last_i,
                 });
@@ -418,14 +451,18 @@ mod tests {
         }
     }
 
+    fn mk_arc_tracks(tracks: Vec<Track>) -> Vec<Arc<Track>> {
+        tracks.into_iter().map(Arc::new).collect()
+    }
+
     #[test]
     fn exact_artist_match_ranks_first_before_prefix_and_partial() {
-        let tracks = vec![
+        let tracks = mk_arc_tracks(vec![
             mk_track(1, "A Muse Tribute", "Covers", Some(2020), Some(1), "Hysteria"),
             mk_track(2, "Musecore", "Origins", Some(2015), Some(1), "Intro"),
             mk_track(3, "Muse", "Absolution", Some(2003), Some(2), "Time Is Running Out"),
             mk_track(4, "Muse", "Showbiz", Some(1999), Some(1), "Sunburn"),
-        ];
+        ]);
 
         let groups = group_tracks_by_artist_and_album(&tracks, "muse");
         assert_eq!(groups.len(), 3);
@@ -440,12 +477,12 @@ mod tests {
 
     #[test]
     fn exact_album_and_track_match_rank_above_prefix_and_unknown_year_last() {
-        let tracks = vec![
+        let tracks = mk_arc_tracks(vec![
             mk_track(1, "Animals As Leaders", "Joy of Motion", Some(2014), Some(1), "Kascade"),
             mk_track(2, "Pink Floyd", "Animals", Some(1977), Some(1), "Pigs on the Wing"),
             mk_track(3, "Pink Floyd", "Unreleased", None, Some(1), "Demo"),
             mk_track(4, "Pink Floyd", "Meddle", Some(1971), Some(1), "One of These Days"),
-        ];
+        ]);
 
         let groups = group_tracks_by_artist_and_album(&tracks, "animals");
         // Rank 1 (exact album "Animals") beats Rank 2 (prefix "Animals As Leaders")
@@ -460,11 +497,11 @@ mod tests {
 
     #[test]
     fn flatten_albums_prioritizes_exact_album_title_then_exact_artist() {
-        let tracks = vec![
+        let tracks = mk_arc_tracks(vec![
             mk_track(1, "Rush", "Moving Pictures", Some(1981), Some(1), "Tom Sawyer"),
             mk_track(2, "Rush", "Rush", Some(1974), Some(1), "Finding My Way"),
             mk_track(3, "Various", "Gold Rush", Some(2010), Some(1), "Track 1"),
-        ];
+        ]);
 
         let groups = group_tracks_by_artist_and_album(&tracks, "rush");
         let albums = flatten_albums_for_tab(&groups, "rush");
@@ -475,18 +512,16 @@ mod tests {
 
     #[test]
     fn discography_layout_maps_every_navigable_track_to_its_exact_list_row() {
-        let tracks = vec![
+        let tracks = mk_arc_tracks(vec![
             mk_track(10, "Opeth", "Blackwater Park", Some(2001), Some(2), "Bleak"),
             mk_track(11, "Opeth", "Blackwater Park", Some(2001), Some(1), "The Leper Affinity"),
             mk_track(12, "Tool", "Lateralus", Some(2001), Some(1), "The Grudge"),
-        ];
+        ]);
 
         let groups = group_tracks_by_artist_and_album(&tracks, "");
         let layout = build_discography_layout(&groups);
-        let queue = flatten_groups_to_queue(&groups);
 
         assert_eq!(layout.nav_tracks.len(), 3);
-        assert_eq!(queue.len(), 3);
         // Track #1 ("The Leper Affinity") sorted before Track #2 ("Bleak")
         assert_eq!(layout.nav_tracks[0].title, "The Leper Affinity");
         assert_eq!(layout.nav_tracks[1].title, "Bleak");

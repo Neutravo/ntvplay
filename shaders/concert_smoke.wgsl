@@ -80,20 +80,24 @@ fn noise(p: vec2<f32>) -> f32 {
 }
 
 const ROT: mat2x2<f32> = mat2x2<f32>(0.80, -0.60, 0.60, 0.80);
+const SMOKE_FBM_INV_NORM: f32 = 0.9324853;
+const CLOUD_BASE_INV_NORM: f32 = 0.9958928;
+const LIGHT_DIR: vec2<f32> = vec2<f32>(0.06111013, 0.99813104);
+const BEAM_L_DIR: vec2<f32> = vec2<f32>(0.21486284, -0.9766442);
+const BEAM_C_DIR: vec2<f32> = vec2<f32>(-0.019996002, -0.9998001);
+const BEAM_R_DIR: vec2<f32> = vec2<f32>(-0.23337296, -0.9723873);
 
 // 7-octave high-detail gaseous fBm
 fn smoke_fbm(p_in: vec2<f32>) -> f32 {
     var p = p_in;
     var value = 0.0;
     var amp = 0.50;
-    var norm = 0.0;
     for (var i = 0; i < 7; i = i + 1) {
         value = value + amp * noise(p);
-        norm = norm + amp;
         p = ROT * p * 2.07 + vec2<f32>(13.1, 7.7);
         amp = amp * 0.54;
     }
-    return value / norm;
+    return value * SMOKE_FBM_INV_NORM;
 }
 
 // Lighter 4-octave version for soft large-scale cloud envelope & shadow taps
@@ -101,14 +105,12 @@ fn cloud_base(p_in: vec2<f32>) -> f32 {
     var p = p_in;
     var value = 0.0;
     var amp = 0.52;
-    var norm = 0.0;
     for (var i = 0; i < 4; i = i + 1) {
         value = value + amp * noise(p);
-        norm = norm + amp;
         p = ROT * p * 2.02 + vec2<f32>(5.3, 11.9);
         amp = amp * 0.52;
     }
-    return value / norm;
+    return value * CLOUD_BASE_INV_NORM;
 }
 
 fn sample_smoke_density(p: vec2<f32>, uv: vec2<f32>, t: f32) -> f32 {
@@ -173,11 +175,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let density = sample_smoke_density(p, uv, t);
 
     // 2. 3-tap volumetric self-shadowing toward overhead stage lights (Beer-Lambert transmittance)
-    let light_dir = normalize(vec2<f32>(0.06, 0.98));
     var occ = 0.0;
-    occ = occ + sample_smoke_shadow(p + light_dir * 0.06, uv + vec2<f32>(0.0, 0.06), t) * 0.45;
-    occ = occ + sample_smoke_shadow(p + light_dir * 0.14, uv + vec2<f32>(0.0, 0.14), t) * 0.35;
-    occ = occ + sample_smoke_shadow(p + light_dir * 0.25, uv + vec2<f32>(0.0, 0.25), t) * 0.20;
+    occ = occ + sample_smoke_shadow(p + LIGHT_DIR * 0.06, uv + vec2<f32>(0.0, 0.06), t) * 0.45;
+    occ = occ + sample_smoke_shadow(p + LIGHT_DIR * 0.14, uv + vec2<f32>(0.0, 0.14), t) * 0.35;
+    occ = occ + sample_smoke_shadow(p + LIGHT_DIR * 0.25, uv + vec2<f32>(0.0, 0.25), t) * 0.20;
 
     let transmittance = exp(-occ * 1.65);
     let powder_scatter = 1.0 - exp(-density * 2.6);
@@ -198,9 +199,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let hot_core_color = mix(stage_color * 1.28, vec3<f32>(1.0, 0.98, 0.96), 0.18);
 
     // 4. Overhead spotlight beams
-    let beam_l = stage_spotlight(uv, vec2<f32>(0.28 + sway * 0.3, 1.06), normalize(vec2<f32>(0.22, -1.0)), 0.26);
-    let beam_c = stage_spotlight(uv, vec2<f32>(0.52 - sway * 0.2, 1.08), normalize(vec2<f32>(-0.02, -1.0)), 0.30);
-    let beam_r = stage_spotlight(uv, vec2<f32>(0.74 + sway * 0.25, 1.06), normalize(vec2<f32>(-0.24, -1.0)), 0.26);
+    let beam_l = stage_spotlight(uv, vec2<f32>(0.28 + sway * 0.3, 1.06), BEAM_L_DIR, 0.26);
+    let beam_c = stage_spotlight(uv, vec2<f32>(0.52 - sway * 0.2, 1.08), BEAM_C_DIR, 0.30);
+    let beam_r = stage_spotlight(uv, vec2<f32>(0.74 + sway * 0.25, 1.06), BEAM_R_DIR, 0.26);
     let beams = (color_a * beam_l + color_b * beam_c + color_c * beam_r) * 0.56;
 
     // 5. Final volumetric composite
@@ -224,15 +225,18 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let bass_lit = u.bass_flash * (0.28 + density * 0.95);
     col = col + vec3<f32>(1.0, 0.99, 1.0) * bass_lit * 0.68;
 
-    // 7. Treble-driven organic smoky edge-frame lightning
+    // 7. Treble-driven organic smoky edge-frame lightning (skip 11 noise octaves when quiet or in screen interior)
     let edge_dist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let organic_edge = smoke_fbm(p * 2.9 + vec2<f32>(-u.time * 0.22, u.time * 0.17));
-    let edge_wisps = cloud_base(p * 5.2 + vec2<f32>(u.time * 0.35, -u.time * 0.28));
-    let warped_edge = edge_dist - (organic_edge - 0.38) * 0.17 - density * 0.055;
-    let frame_mask = pow(1.0 - smoothstep(-0.03, 0.15, warped_edge), 1.85);
-    let rim_texture = 0.45 + 0.55 * density + 0.35 * edge_wisps;
-    let treble_lit = frame_mask * rim_texture * treble_flash * 0.98;
-    col = col + vec3<f32>(0.97, 0.99, 1.0) * treble_lit;
+    var treble_lit = 0.0;
+    if (treble_flash > 0.001 && edge_dist < 0.32) {
+        let organic_edge = smoke_fbm(p * 2.9 + vec2<f32>(-u.time * 0.22, u.time * 0.17));
+        let edge_wisps = cloud_base(p * 5.2 + vec2<f32>(u.time * 0.35, -u.time * 0.28));
+        let warped_edge = edge_dist - (organic_edge - 0.38) * 0.17 - density * 0.055;
+        let frame_mask = pow(1.0 - smoothstep(-0.03, 0.15, warped_edge), 1.85);
+        let rim_texture = 0.45 + 0.55 * density + 0.35 * edge_wisps;
+        treble_lit = frame_mask * rim_texture * treble_flash * 0.98;
+        col = col + vec3<f32>(0.97, 0.99, 1.0) * treble_lit;
+    }
 
     col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
 

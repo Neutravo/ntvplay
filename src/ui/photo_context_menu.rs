@@ -9,7 +9,8 @@ use crate::ui::stage::ImmersiveStageView;
 pub struct PhotoContextMenuState {
     pub x: f32,
     pub y: f32,
-    pub confirm_delete: bool,
+    /// Relative path of the exact photo awaiting the second confirmation click.
+    pub confirm_delete_rel: Option<String>,
 }
 
 impl PhotoContextMenuState {
@@ -17,15 +18,16 @@ impl PhotoContextMenuState {
         Self {
             x,
             y,
-            confirm_delete: false,
+            confirm_delete_rel: None,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_photo_context_menu(
     menu: &PhotoContextMenuState,
     artist: &str,
-    has_photo: bool,
+    current_photo_rel: Option<&str>,
     is_already_default: bool,
     vw: f32,
     vh: f32,
@@ -35,7 +37,9 @@ pub fn render_photo_context_menu(
     let menu_h = 220.0;
     let left = menu.x.min((vw - menu_w - 16.0).max(12.0)).max(12.0);
     let top = menu.y.min((vh - menu_h - 16.0).max(12.0)).max(12.0);
-    let confirm_delete = menu.confirm_delete;
+    let has_photo = current_photo_rel.is_some();
+    let confirm_delete =
+        has_photo && menu.confirm_delete_rel.as_deref() == current_photo_rel;
 
     let default_label = if is_already_default {
         format!("Default photo for {artist}  ✓")

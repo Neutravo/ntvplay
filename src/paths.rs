@@ -110,6 +110,12 @@ impl AppPaths {
         fs::create_dir_all(&self.cache_dir)?;
         fs::create_dir_all(&self.covers_dir)?;
         fs::create_dir_all(&self.artist_photos_staging_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&self.cache_dir, fs::Permissions::from_mode(0o700));
+        }
         Ok(())
     }
 }

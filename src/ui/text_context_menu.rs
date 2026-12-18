@@ -1,6 +1,7 @@
+use std::collections::HashSet;
+
 use gpui::{
-    BoxShadow, Context, Filter, IntoElement, MouseButton, SharedString, div, prelude::*, px, rgb,
-    rgba,
+    BoxShadow, Context, Filter, IntoElement, MouseButton, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::fonts::{
@@ -22,7 +23,8 @@ pub struct TextContextMenuState {
     pub y: f32,
     pub active_root: Option<ContextMenuRootSection>,
     pub hovered_font_id: Option<String>,
-    pub confirm_delete_font: bool,
+    /// Exact font ID awaiting the second confirmation click for permanent deletion.
+    pub confirm_delete_font_id: Option<String>,
 }
 
 impl TextContextMenuState {
@@ -32,7 +34,7 @@ impl TextContextMenuState {
             y,
             active_root: None,
             hovered_font_id: None,
-            confirm_delete_font: false,
+            confirm_delete_font_id: None,
         }
     }
 }
@@ -56,7 +58,7 @@ pub fn render_text_context_menu(
     artist_name: &str,
     committed_font_id: &str,
     committed_variant_id: &str,
-    deleted_fonts: &[String],
+    deleted_fonts: &HashSet<String>,
     vw: f32,
     vh: f32,
     cx: &mut Context<ImmersiveStageView>,
@@ -95,9 +97,7 @@ pub fn render_text_context_menu(
     };
 
     let active_root = menu.active_root;
-    let hovered_fid = menu.hovered_font_id.clone();
-    let committed_fid_owned = committed_font_id.to_string();
-    let committed_vid_owned = committed_variant_id.to_string();
+    let hovered_fid = menu.hovered_font_id.as_deref();
 
     div()
         .id("text-context-menu-layer")
@@ -259,7 +259,8 @@ pub fn render_text_context_menu(
                         .child(format!("Default font for {artist_name}")),
                 )
                 .when(!is_protected_ui_font(committed_font_id), |card| {
-                    let confirm = menu.confirm_delete_font;
+                    let confirm =
+                        menu.confirm_delete_font_id.as_deref() == Some(committed_font_id);
                     card.child(
                         div()
                             .id("text-menu-delete-font")
@@ -425,10 +426,6 @@ pub fn render_text_context_menu(
         })
         // Level 2b: Font Family Scrollable List (with live hover preview!)
         .when(active_root == Some(ContextMenuRootSection::Font), |layer| {
-            let fonts: Vec<_> = all_fonts()
-                .iter()
-                .filter(|f| !deleted_fonts.iter().any(|d| d == f.id))
-                .collect();
             let list_top = top.min((vh - max_list_h - 12.0).max(12.0));
 
             let layer = layer.child(
@@ -450,84 +447,85 @@ pub fn render_text_context_menu(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    .children(fonts.iter().map(|font| {
-                        let fid = font.id.to_string();
-                        let def_vid = font.default_variant_id.to_string();
-                        let is_selected = fid == committed_fid_owned;
-                        let is_hovered = hovered_fid.as_deref() == Some(font.id);
-                        let (_, preview_var) =
-                            resolve_font_variant(font.id, Some(font.default_variant_id));
-                        let has_multi_variants = font.variants.len() > 1;
+                    .children(
+                        all_fonts()
+                            .iter()
+                            .filter(|f| !deleted_fonts.contains(f.id))
+                            .enumerate()
+                            .map(|(idx, font)| {
+                                let fid: &'static str = font.id;
+                                let def_vid: &'static str = font.default_variant_id;
+                                let is_selected = fid == committed_font_id;
+                                let is_hovered = hovered_fid == Some(fid);
+                                let (_, preview_var) = resolve_font_variant(fid, Some(def_vid));
+                                let has_multi_variants = font.variants.len() > 1;
 
-                        let fid_h = fid.clone();
-                        let vid_h = def_vid.clone();
-                        let fid_c = fid.clone();
-                        let vid_c = def_vid.clone();
-
-                        div()
-                            .id(SharedString::from(format!("ctx-font-{}", font.id)))
-                            .px(px(16.0))
-                            .py(px(8.0))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .bg(if is_hovered {
-                                rgba(0xffffff29)
-                            } else if is_selected {
-                                rgba(0xffffff14)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(|s| s.bg(rgba(0xffffff24)))
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                if *hovered {
-                                    this.hover_context_menu_font(&fid_h, &vid_h, cx);
-                                }
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !has_multi_variants {
-                                        this.commit_font_and_close(&fid_c, &vid_c, cx);
-                                    } else {
-                                        this.hover_context_menu_font(&fid_c, &vid_c, cx);
-                                    }
-                                }),
-                            )
-                            .child(
                                 div()
-                                    .font_family(preview_var.gpui_family)
-                                    .font_weight(to_gpui_weight(preview_var.weight))
-                                    .when(preview_var.italic, |d| d.italic())
-                                    .text_size(px(21.0))
-                                    .line_height(px(26.0))
-                                    .text_color(rgb(0xffffff))
-                                    .truncate()
-                                    .child(font.label),
-                            )
-                            .child(
-                                div()
+                                    .id(("ctx-font", idx))
+                                    .px(px(16.0))
+                                    .py(px(8.0))
+                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .flex_shrink_0()
-                                    .text_size(px(15.0))
-                                    .text_color(rgb(0xd4d4d8))
-                                    .when(is_selected, |d| d.child("✓"))
-                                    .when(has_multi_variants, |d| {
-                                        d.child(div().text_color(rgb(0xa1a1aa)).child("▸"))
-                                    }),
-                            )
-                    })),
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .bg(if is_hovered {
+                                        rgba(0xffffff29)
+                                    } else if is_selected {
+                                        rgba(0xffffff14)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|s| s.bg(rgba(0xffffff24)))
+                                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                        if *hovered {
+                                            this.hover_context_menu_font(fid, def_vid, cx);
+                                        }
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if !has_multi_variants {
+                                                this.commit_font_and_close(fid, def_vid, cx);
+                                            } else {
+                                                this.hover_context_menu_font(fid, def_vid, cx);
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(preview_var.gpui_family)
+                                            .font_weight(to_gpui_weight(preview_var.weight))
+                                            .when(preview_var.italic, |d| d.italic())
+                                            .text_size(px(21.0))
+                                            .line_height(px(26.0))
+                                            .text_color(rgb(0xffffff))
+                                            .truncate()
+                                            .child(font.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(15.0))
+                                            .text_color(rgb(0xd4d4d8))
+                                            .when(is_selected, |d| d.child("✓"))
+                                            .when(has_multi_variants, |d| {
+                                                d.child(div().text_color(rgb(0xa1a1aa)).child("▸"))
+                                            }),
+                                    )
+                            }),
+                    ),
             );
 
             // Level 3: Variants Submenu for Hovered Font Family
-            if let Some(ref hfid) = hovered_fid {
+            if let Some(hfid) = hovered_fid {
                 let (hfont, _) = resolve_font_variant(hfid, None);
                 if !hfont.variants.is_empty() {
+                    let hfont_id: &'static str = hfont.id;
                     return layer.child(
                         div()
                             .id("text-menu-variant-list")
@@ -547,21 +545,13 @@ pub fn render_text_context_menu(
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                            .children(hfont.variants.iter().map(|variant| {
-                                let fid = hfont.id.to_string();
-                                let vid = variant.id.to_string();
+                            .children(hfont.variants.iter().enumerate().map(|(idx, variant)| {
+                                let vid: &'static str = variant.id;
                                 let is_active_var =
-                                    fid == committed_fid_owned && vid == committed_vid_owned;
-                                let fid_h = fid.clone();
-                                let vid_h = vid.clone();
-                                let fid_c = fid.clone();
-                                let vid_c = vid.clone();
+                                    hfont_id == committed_font_id && vid == committed_variant_id;
 
                                 div()
-                                    .id(SharedString::from(format!(
-                                        "ctx-var-{}-{}",
-                                        hfont.id, variant.id
-                                    )))
+                                    .id(("ctx-var", idx))
                                     .px(px(16.0))
                                     .py(px(8.0))
                                     .cursor_pointer()
@@ -577,14 +567,14 @@ pub fn render_text_context_menu(
                                     .hover(|s| s.bg(rgba(0xffffff24)))
                                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                         if *hovered {
-                                            this.preview_variant_only(&fid_h, &vid_h, cx);
+                                            this.preview_variant_only(hfont_id, vid, cx);
                                         }
                                     }))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.commit_font_and_close(&fid_c, &vid_c, cx);
+                                            this.commit_font_and_close(hfont_id, vid, cx);
                                         }),
                                     )
                                     .child(

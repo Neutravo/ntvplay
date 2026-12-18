@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=ntvplay
+Comment=Immersive native GPU-accelerated local desktop music player
+Exec=ntvplay
+Icon=ntvplay
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=ntvplay

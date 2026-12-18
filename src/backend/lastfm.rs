@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
+use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -10,8 +12,10 @@ use crate::backend::db::Database;
 use crate::backend::models::Track;
 
 const LASTFM_API_URL: &str = "https://ws.audioscrobbler.com/2.0/";
-const USER_AGENT: &str = "music-player-gpui/0.1 (desktop-gpui)";
+const USER_AGENT: &str = "ntvplay/0.1 (desktop-gpui)";
 const MAX_TOP_ARTIST_PAGES: usize = 5;
+
+static SHARED_HTTP_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,15 +61,31 @@ pub struct LastFmTrackInfo {
 }
 
 fn build_client() -> Result<Client, String> {
-    Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+    SHARED_HTTP_CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .user_agent(USER_AGENT)
+                .timeout(Duration::from_secs(12))
+                .redirect(Policy::none())
+                .build()
+                .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+        })
+        .clone()
+}
+
+pub(crate) fn is_valid_lastfm_token_or_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 pub fn compute_api_sig(params: &BTreeMap<&str, &str>, secret: &str) -> String {
-    let mut payload = String::new();
+    let est_len: usize = params
+        .iter()
+        .map(|(k, v)| k.len() + v.len())
+        .sum::<usize>()
+        + secret.len();
+    let mut payload = String::with_capacity(est_len);
     for (k, v) in params {
         if *k == "format" || *k == "callback" {
             continue;
@@ -103,6 +123,9 @@ pub fn start_auth(api_key: &str, api_secret: &str) -> Result<LastFmAuthStart, St
     if key.is_empty() || secret.is_empty() {
         return Err("API Key and Shared Secret are required".to_string());
     }
+    if !is_valid_lastfm_token_or_key(key) {
+        return Err("Invalid Last.fm API Key format (expected alphanumeric characters)".to_string());
+    }
 
     let mut sig_params = BTreeMap::new();
     sig_params.insert("api_key", key);
@@ -128,7 +151,9 @@ pub fn start_auth(api_key: &str, api_secret: &str) -> Result<LastFmAuthStart, St
     let token = json
         .get("token")
         .and_then(|t| t.as_str())
-        .ok_or_else(|| "Missing token in Last.fm response".to_string())?
+        .map(str::trim)
+        .filter(|t| is_valid_lastfm_token_or_key(t))
+        .ok_or_else(|| "Missing or invalid token in Last.fm response".to_string())?
         .to_string();
 
     let auth_url = format!("https://www.last.fm/api/auth/?api_key={key}&token={token}");
@@ -139,6 +164,12 @@ pub fn start_auth(api_key: &str, api_secret: &str) -> Result<LastFmAuthStart, St
 }
 
 fn open_url_in_browser(url: &str) {
+    if !url.starts_with("https://www.last.fm/api/auth/?")
+        || url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return;
+    }
+
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 
@@ -146,9 +177,50 @@ fn open_url_in_browser(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
 
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn();
+    open_url_windows(url);
+}
+
+#[cfg(target_os = "windows")]
+fn open_url_windows(url: &str) {
+    use std::ffi::c_void;
+    use std::iter;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let op: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(iter::once(0))
+        .collect();
+    let target: Vec<u16> = std::ffi::OsStr::new(url)
+        .encode_wide()
+        .chain(iter::once(0))
+        .collect();
+
+    // SAFETY: `op` and `target` are valid NUL-terminated UTF-16 buffers that outlive
+    // the synchronous `ShellExecuteW` call; null pointers are documented as valid
+    // for unused parameters, and `SW_SHOWNORMAL = 1`.
+    unsafe {
+        let _ = ShellExecuteW(
+            ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+        );
+    }
 }
 
 #[allow(dead_code)]
@@ -162,6 +234,9 @@ pub fn complete_auth(
     let tok = token.trim();
     if key.is_empty() || secret.is_empty() || tok.is_empty() {
         return Err("Missing API Key, Secret, or authorization token".to_string());
+    }
+    if !is_valid_lastfm_token_or_key(key) || !is_valid_lastfm_token_or_key(tok) {
+        return Err("Invalid Last.fm API Key or token format".to_string());
     }
 
     let mut sig_params = BTreeMap::new();
@@ -837,5 +912,14 @@ mod tests {
         assert_eq!(scrobble_threshold_secs(30.0), None);
         assert_eq!(scrobble_threshold_secs(200.0), Some(100.0));
         assert_eq!(scrobble_threshold_secs(600.0), Some(240.0));
+    }
+
+    #[test]
+    fn validates_strict_alphanumeric_tokens_and_keys() {
+        assert!(is_valid_lastfm_token_or_key("0123456789abcdefABCDEF"));
+        assert!(!is_valid_lastfm_token_or_key(""));
+        assert!(!is_valid_lastfm_token_or_key("abc&cb=https://evil.example"));
+        assert!(!is_valid_lastfm_token_or_key("token with spaces"));
+        assert!(!is_valid_lastfm_token_or_key("token\"quote"));
     }
 }

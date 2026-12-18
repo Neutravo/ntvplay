@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,17 +43,54 @@ impl Default for SmokePalette {
     }
 }
 
+fn clamp_smoke_dimensions(logical_width: f32, logical_height: f32) -> (u32, u32) {
+    // Keep aspect ratio faithful while capping offscreen size to <= 1088x640 for fast <1ms GPU atlas upload even on 4K/5K displays
+    let mut w = (logical_width * SMOKE_RENDER_SCALE).round();
+    let mut h = (logical_height * SMOKE_RENDER_SCALE).round();
+    if w > 1088.0 {
+        let scale = 1088.0 / w;
+        w = 1088.0;
+        h = (h * scale).round();
+    }
+    if h > 640.0 {
+        let scale = 640.0 / h;
+        h = 640.0;
+        w = (w * scale).round();
+    }
+    let w = (w as u32).clamp(160, 1088);
+    let h = (h as u32).clamp(90, 640);
+    (w, h)
+}
+
+fn compute_simulated_pulse(wall_time: f32) -> (f32, f32) {
+    let beat_phase = (wall_time * (122.0 / 60.0)).fract();
+    let kick = if beat_phase < 0.14 {
+        (1.0 - beat_phase / 0.14).powf(1.8) * 0.92
+    } else {
+        0.0
+    };
+    let hat_phase = (wall_time * (244.0 / 60.0) + 0.5).fract();
+    let hat = if hat_phase < 0.11 {
+        (1.0 - hat_phase / 0.11).powf(2.0) * 0.85
+    } else {
+        0.0
+    };
+    (kick, hat)
+}
+
 pub struct SmokeSharedControls {
     target_width: AtomicU32,
     target_height: AtomicU32,
     speed_bits: AtomicU32,
     flash_intensity_bits: AtomicU32,
-    /// Direct lock-free shared atomics from `AudioEngine` (zero IPC!)
-    live_audio: Mutex<Option<AudioEnergyAtomics>>,
+    /// Direct lock-free shared atomics from `AudioEngine` (zero IPC, zero per-frame lock!)
+    live_audio: OnceLock<AudioEnergyAtomics>,
     bass_bits: AtomicU32,
     treble_bits: AtomicU32,
     playing: AtomicBool,
     simulated_pulse: AtomicBool,
+    /// Pauses GPU rendering while window is hidden in system tray.
+    suspended: AtomicBool,
     palette: Mutex<SmokePalette>,
     latest_frame: Mutex<Option<Arc<RenderImage>>>,
     frames_rendered: AtomicU64,
@@ -65,28 +102,22 @@ pub struct SmokeSharedControls {
 
 impl SmokeSharedControls {
     pub fn set_viewport_size(&self, logical_width: f32, logical_height: f32) {
-        // Keep aspect ratio faithful while capping offscreen size to <= 1088x612 for fast <1ms GPU atlas upload even on 4K/5K displays
-        let mut w = (logical_width * SMOKE_RENDER_SCALE).round();
-        let mut h = (logical_height * SMOKE_RENDER_SCALE).round();
-        if w > 1088.0 {
-            let scale = 1088.0 / w;
-            w = 1088.0;
-            h = (h * scale).round();
-        }
-        if h > 640.0 {
-            let scale = 640.0 / h;
-            h = 640.0;
-            w = (w * scale).round();
-        }
-        let w = (w as u32).clamp(160, 1088);
-        let h = (h as u32).clamp(90, 640);
+        let (w, h) = clamp_smoke_dimensions(logical_width, logical_height);
         self.target_width.store(w, Ordering::Relaxed);
         self.target_height.store(h, Ordering::Relaxed);
     }
 
+    pub fn set_suspended(&self, suspended: bool) {
+        self.suspended.store(suspended, Ordering::Relaxed);
+    }
+
     pub fn set_speed(&self, speed: f32) {
-        self.speed_bits
-            .store(speed.clamp(0.15, 4.5).to_bits(), Ordering::Relaxed);
+        let speed = if speed.is_finite() {
+            speed.clamp(0.15, 4.5)
+        } else {
+            1.0
+        };
+        self.speed_bits.store(speed.to_bits(), Ordering::Relaxed);
     }
 
     pub fn speed(&self) -> f32 {
@@ -95,8 +126,13 @@ impl SmokeSharedControls {
 
     #[allow(dead_code)]
     pub fn set_flash_intensity(&self, intensity: f32) {
+        let intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 2.6)
+        } else {
+            1.0
+        };
         self.flash_intensity_bits
-            .store(intensity.clamp(0.0, 2.6).to_bits(), Ordering::Relaxed);
+            .store(intensity.to_bits(), Ordering::Relaxed);
     }
 
     pub fn flash_intensity(&self) -> f32 {
@@ -115,9 +151,7 @@ impl SmokeSharedControls {
     }
 
     pub fn attach_live_audio(&self, atomics: AudioEnergyAtomics) {
-        if let Ok(mut guard) = self.live_audio.lock() {
-            *guard = Some(atomics);
-        }
+        let _ = self.live_audio.set(atomics);
         self.simulated_pulse.store(false, Ordering::Relaxed);
     }
 
@@ -185,19 +219,19 @@ impl Drop for SmokeRendererHandle {
 
 impl SmokeRendererHandle {
     pub fn spawn(initial_w: f32, initial_h: f32) -> Self {
-        let w = ((initial_w * SMOKE_RENDER_SCALE).round() as u32).clamp(160, 1440);
-        let h = ((initial_h * SMOKE_RENDER_SCALE).round() as u32).clamp(90, 900);
+        let (w, h) = clamp_smoke_dimensions(initial_w, initial_h);
 
         let controls = Arc::new(SmokeSharedControls {
             target_width: AtomicU32::new(w),
             target_height: AtomicU32::new(h),
             speed_bits: AtomicU32::new(1.0f32.to_bits()),
             flash_intensity_bits: AtomicU32::new(1.0f32.to_bits()),
-            live_audio: Mutex::new(None),
+            live_audio: OnceLock::new(),
             bass_bits: AtomicU32::new(0.0f32.to_bits()),
             treble_bits: AtomicU32::new(0.0f32.to_bits()),
             playing: AtomicBool::new(true),
             simulated_pulse: AtomicBool::new(true),
+            suspended: AtomicBool::new(false),
             palette: Mutex::new(SmokePalette::default()),
             latest_frame: Mutex::new(None),
             frames_rendered: AtomicU64::new(0),
@@ -280,7 +314,8 @@ struct WgpuSmokeEngine {
 impl WgpuSmokeEngine {
     fn new(width: u32, height: u32) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            // PRIMARY enables Vulkan (Linux/Windows), DX12 (Windows), and Metal (macOS), with GL fallback
+            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
@@ -480,17 +515,15 @@ impl WgpuSmokeEngine {
         let unpadded = (width * 4) as usize;
 
         let total_len = unpadded * height as usize;
-        let mut pixels = vec![0u8; total_len];
+        let mut pixels = Vec::with_capacity(total_len);
         {
             let data = slice.get_mapped_range();
             if padded == unpadded {
-                pixels.copy_from_slice(&data[..total_len]);
+                pixels.extend_from_slice(&data[..total_len]);
             } else {
                 for row in 0..height as usize {
                     let src_start = row * padded;
-                    let dst_start = row * unpadded;
-                    pixels[dst_start..dst_start + unpadded]
-                        .copy_from_slice(&data[src_start..src_start + unpadded]);
+                    pixels.extend_from_slice(&data[src_start..src_start + unpadded]);
                 }
             }
         }
@@ -510,7 +543,7 @@ fn run_smoke_gpu_thread(controls: Arc<SmokeSharedControls>) {
     let mut engine = match WgpuSmokeEngine::new(init_w, init_h) {
         Ok(e) => {
             if let Ok(mut name) = controls.adapter_name.lock() {
-                *name = e.adapter_name.clone();
+                name.clone_from(&e.adapter_name);
             }
             e
         }
@@ -537,6 +570,13 @@ fn run_smoke_gpu_thread(controls: Arc<SmokeSharedControls>) {
     let mut cur_palette = SmokePalette::default();
 
     while !controls.shutdown.load(Ordering::Relaxed) {
+        if controls.suspended.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(120));
+            last_instant = Instant::now();
+            next_deadline = last_instant;
+            continue;
+        }
+
         let frame_start = Instant::now();
         let dt = frame_start
             .duration_since(last_instant)
@@ -551,43 +591,18 @@ fn run_smoke_gpu_thread(controls: Arc<SmokeSharedControls>) {
         smooth_speed += (target_speed - smooth_speed) * speed_blend;
         sim_time += dt * smooth_speed;
 
-        let live_atomics = controls.live_audio.lock().ok().and_then(|g| g.clone());
-        let (abs_bass, abs_treble) = if let Some(ref audio) = live_atomics {
+        let (abs_bass, abs_treble) = if let Some(audio) = controls.live_audio.get() {
             let (b, t, is_playing) = audio.sample();
             if is_playing {
                 (b, t)
             } else if controls.simulated_pulse.load(Ordering::Relaxed) {
-                let beat_phase = (wall_time * (122.0 / 60.0)).fract();
-                let kick = if beat_phase < 0.14 {
-                    (1.0 - beat_phase / 0.14).powf(1.8) * 0.92
-                } else {
-                    0.0
-                };
-                let hat_phase = (wall_time * (244.0 / 60.0) + 0.5).fract();
-                let hat = if hat_phase < 0.11 {
-                    (1.0 - hat_phase / 0.11).powf(2.0) * 0.85
-                } else {
-                    0.0
-                };
-                (kick, hat)
+                compute_simulated_pulse(wall_time)
             } else {
                 (0.0, 0.0)
             }
         } else if controls.playing.load(Ordering::Relaxed) {
             if controls.simulated_pulse.load(Ordering::Relaxed) {
-                let beat_phase = (wall_time * (122.0 / 60.0)).fract();
-                let kick = if beat_phase < 0.14 {
-                    (1.0 - beat_phase / 0.14).powf(1.8) * 0.92
-                } else {
-                    0.0
-                };
-                let hat_phase = (wall_time * (244.0 / 60.0) + 0.5).fract();
-                let hat = if hat_phase < 0.11 {
-                    (1.0 - hat_phase / 0.11).powf(2.0) * 0.85
-                } else {
-                    0.0
-                };
-                (kick, hat)
+                compute_simulated_pulse(wall_time)
             } else {
                 (
                     f32::from_bits(controls.bass_bits.load(Ordering::Relaxed)),

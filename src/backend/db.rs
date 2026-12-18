@@ -8,7 +8,23 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Result as SqlResult, pa
 
 use crate::backend::dsp::AudioDspSettings;
 use crate::backend::lastfm::{LastFmConfig, LastFmStatus};
+use crate::backend::library::is_safe_cover_id;
 use crate::backend::models::{Folder, SessionState, Track};
+
+pub struct BatchTrackMetadataUpdate<'a> {
+    pub id: i64,
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub album: &'a str,
+    pub album_artist: Option<&'a str>,
+    pub year: Option<i32>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub genre: Option<&'a str>,
+    pub location: Option<&'a str>,
+    pub cover_id: Option<&'a str>,
+    pub modified_at: i64,
+}
 
 #[cfg(test)]
 pub struct NewTrack<'a> {
@@ -64,12 +80,31 @@ impl Database {
     pub fn open(path: &Path) -> SqlResult<Self> {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         let conn = Connection::open(path)?;
         let db = Self {
             conn: Mutex::new(conn),
         };
         db.init_schema()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            let base = path.as_os_str().to_os_string();
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = base.clone();
+                sidecar.push(suffix);
+                let sidecar_path = Path::new(&sidecar);
+                if sidecar_path.exists() {
+                    let _ = fs::set_permissions(sidecar_path, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
         Ok(db)
     }
 
@@ -83,11 +118,17 @@ impl Database {
         Ok(db)
     }
 
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn init_schema(&self) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS folders (
@@ -252,7 +293,7 @@ impl Database {
 
         // Write everything atomically into our isolated GPUI database
         {
-            let mut dst = self.conn.lock().unwrap();
+            let mut dst = self.lock_conn();
             let tx = dst.transaction().map_err(|e| e.to_string())?;
 
             for (id, path, added_at) in &folders {
@@ -265,6 +306,7 @@ impl Database {
             }
 
             for t in &tracks {
+                let safe_cover = t.cover_id.as_deref().filter(|cid| is_safe_cover_id(cid));
                 tx.execute(
                     "INSERT OR REPLACE INTO tracks (
                         id, path, title, artist, album, album_artist, year,
@@ -284,7 +326,7 @@ impl Database {
                         t.genre,
                         t.location,
                         t.duration_secs,
-                        t.cover_id,
+                        safe_cover,
                         t.modified_at,
                         t.replaygain_track_db,
                         t.replaygain_album_db,
@@ -320,17 +362,32 @@ impl Database {
         if let Some(src_covers) = legacy_covers_dir {
             if src_covers.is_dir() {
                 let _ = fs::create_dir_all(isolated_covers_dir);
+                let canon_src = fs::canonicalize(src_covers).ok();
                 let unique_covers: HashSet<&str> = tracks
                     .iter()
                     .filter_map(|t| t.cover_id.as_deref())
+                    .filter(|cid| is_safe_cover_id(cid))
                     .collect();
                 for cid in unique_covers {
                     let src_file = src_covers.join(cid);
                     let dst_file = isolated_covers_dir.join(cid);
-                    if src_file.is_file() && !dst_file.exists() {
-                        if fs::copy(&src_file, &dst_file).is_ok() {
-                            report.copied_covers += 1;
+                    let Ok(meta) = fs::symlink_metadata(&src_file) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_file() || dst_file.exists() {
+                        continue;
+                    }
+                    if let Some(ref root) = canon_src {
+                        if let Ok(canon_file) = fs::canonicalize(&src_file) {
+                            if !canon_file.starts_with(root) {
+                                continue;
+                            }
+                        } else {
+                            continue;
                         }
+                    }
+                    if fs::copy(&src_file, &dst_file).is_ok() {
+                        report.copied_covers += 1;
                     }
                 }
             }
@@ -340,7 +397,7 @@ impl Database {
     }
 
     pub fn set_ui_setting(&self, key: &str, value: &str) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO ui_settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -350,7 +407,7 @@ impl Database {
     }
 
     pub fn get_ui_setting(&self, key: &str) -> SqlResult<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT value FROM ui_settings WHERE key = ?1",
             params![key],
@@ -360,7 +417,7 @@ impl Database {
     }
 
     pub fn add_folder(&self, path: &str) -> SqlResult<Folder> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -385,8 +442,9 @@ impl Database {
     }
 
     pub fn remove_folder(&self, folder_id: i64) -> SqlResult<Option<String>> {
-        let conn = self.conn.lock().unwrap();
-        let path: Option<String> = conn
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let path: Option<String> = tx
             .query_row(
                 "SELECT path FROM folders WHERE id = ?1",
                 params![folder_id],
@@ -395,22 +453,23 @@ impl Database {
             .optional()?;
 
         if let Some(ref folder_path) = path {
-            conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
+            tx.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
             let prefix = if folder_path.ends_with(std::path::MAIN_SEPARATOR) {
                 folder_path.clone()
             } else {
                 format!("{}{}", folder_path, std::path::MAIN_SEPARATOR)
             };
-            conn.execute(
-                "DELETE FROM tracks WHERE path = ?1 OR path LIKE ?2",
-                params![folder_path, format!("{}%", prefix)],
+            tx.execute(
+                "DELETE FROM tracks WHERE path = ?1 OR SUBSTR(path, 1, LENGTH(?2)) = ?2",
+                params![folder_path, prefix],
             )?;
         }
+        tx.commit()?;
         Ok(path)
     }
 
     pub fn get_folders(&self) -> SqlResult<Vec<Folder>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt =
             conn.prepare("SELECT id, path, added_at FROM folders ORDER BY added_at ASC")?;
         let rows = stmt.query_map([], |row| {
@@ -424,7 +483,7 @@ impl Database {
     }
 
     pub fn get_existing_track_mtimes(&self) -> SqlResult<HashMap<String, i64>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare("SELECT path, modified_at FROM tracks")?;
         let mut map = HashMap::new();
         let rows =
@@ -438,7 +497,7 @@ impl Database {
 
     #[cfg(test)]
     pub fn upsert_track(&self, track: &NewTrack<'_>) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "
             INSERT INTO tracks (
@@ -488,7 +547,7 @@ impl Database {
         if tracks.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -541,7 +600,7 @@ impl Database {
     }
 
     pub fn remove_missing_tracks(&self, present_paths: &HashSet<String>) -> SqlResult<usize> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let existing: Vec<(i64, String)> = {
             let mut stmt = conn.prepare("SELECT id, path FROM tracks")?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -564,7 +623,7 @@ impl Database {
     }
 
     pub fn get_all_tracks(&self) -> SqlResult<Vec<Track>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "
             SELECT id, path, title, artist, album, album_artist, year,
@@ -591,7 +650,7 @@ impl Database {
             return self.get_all_tracks();
         }
         let like = format!("%{}%", trimmed.to_lowercase());
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "
             SELECT id, path, title, artist, album, album_artist, year,
@@ -623,20 +682,23 @@ impl Database {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().unwrap();
-        let mut by_id = HashMap::new();
-        let mut stmt = conn.prepare(
-            "
-            SELECT id, path, title, artist, album, album_artist, year,
-                   track_number, disc_number, genre, location, duration_secs,
-                   cover_id, modified_at, replaygain_track_db, replaygain_album_db
-            FROM tracks
-            WHERE id = ?1
-            ",
-        )?;
-        for &id in ids {
-            if let Some(track) = stmt.query_row(params![id], map_track_row).optional()? {
-                by_id.insert(id, track);
+        let conn = self.lock_conn();
+        let mut by_id: HashMap<i64, Track> = HashMap::with_capacity(ids.len());
+        const CHUNK: usize = 500;
+        for chunk in ids.chunks(CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, path, title, artist, album, album_artist, year, \
+                 track_number, disc_number, genre, location, duration_secs, \
+                 cover_id, modified_at, replaygain_track_db, replaygain_album_db \
+                 FROM tracks WHERE id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params = rusqlite::params_from_iter(chunk.iter());
+            let rows = stmt.query_map(params, map_track_row)?;
+            for row in rows {
+                let track = row?;
+                by_id.insert(track.id, track);
             }
         }
         let mut ordered = Vec::with_capacity(ids.len());
@@ -652,33 +714,42 @@ impl Database {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "
-            SELECT id, path, title, artist, album, album_artist, year,
-                   track_number, disc_number, genre, location, duration_secs,
-                   cover_id, modified_at, replaygain_track_db, replaygain_album_db
-            FROM tracks
-            WHERE path = ?1
-            ",
-        )?;
+        let conn = self.lock_conn();
+        let mut by_path: HashMap<String, Track> = HashMap::with_capacity(paths.len());
+        const CHUNK: usize = 500;
+        for chunk in paths.chunks(CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, path, title, artist, album, album_artist, year, \
+                 track_number, disc_number, genre, location, duration_secs, \
+                 cover_id, modified_at, replaygain_track_db, replaygain_album_db \
+                 FROM tracks WHERE path IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params = rusqlite::params_from_iter(chunk.iter());
+            let rows = stmt.query_map(params, map_track_row)?;
+            for row in rows {
+                let track = row?;
+                by_path.insert(track.path.clone(), track);
+            }
+        }
         let mut out = Vec::with_capacity(paths.len());
         for p in paths {
-            if let Some(track) = stmt.query_row(params![p], map_track_row).optional()? {
-                out.push(track);
+            if let Some(t) = by_path.get(p) {
+                out.push(t.clone());
             }
         }
         Ok(out)
     }
 
     pub fn count_tracks(&self) -> SqlResult<usize> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))?;
-        Ok(count as usize)
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -688,7 +759,7 @@ impl Database {
     }
 
     pub fn get_setting(&self, key: &str) -> SqlResult<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT value FROM settings WHERE key = ?1",
             params![key],
@@ -699,30 +770,40 @@ impl Database {
 
     pub fn load_session(&self) -> SqlResult<SessionState> {
         let mut session = SessionState::default();
-        if let Some(lang) = self.get_setting("language")? {
-            if lang == "es" || lang == "en" {
-                session.language = lang;
-            }
-        }
-        if let Some(vol) = self.get_setting("volume")? {
-            if let Ok(v) = vol.parse::<f32>() {
-                session.volume = v.clamp(0.0, 1.0);
-            }
-        }
-        if let Some(muted) = self.get_setting("muted")? {
-            session.muted = muted == "true";
-        }
-        if let Some(last_id) = self.get_setting("last_track_id")? {
-            session.last_track_id = last_id.parse::<i64>().ok();
-        }
-        if let Some(pos) = self.get_setting("last_position_secs")? {
-            if let Ok(p) = pos.parse::<f64>() {
-                session.last_position_secs = p.max(0.0);
-            }
-        }
-        if let Some(queue_json) = self.get_setting("last_queue_ids")? {
-            if let Ok(ids) = serde_json::from_str::<Vec<i64>>(&queue_json) {
-                session.last_queue_ids = ids;
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT key, value FROM settings WHERE key IN \
+             ('language', 'volume', 'muted', 'last_track_id', 'last_position_secs', 'last_queue_ids')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            match k.as_str() {
+                "language" if v == "es" || v == "en" => session.language = v,
+                "volume" => {
+                    if let Ok(val) = v.parse::<f32>() {
+                        if val.is_finite() {
+                            session.volume = val.clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                "muted" => session.muted = v == "true",
+                "last_track_id" => session.last_track_id = v.parse::<i64>().ok(),
+                "last_position_secs" => {
+                    if let Ok(p) = v.parse::<f64>() {
+                        if p.is_finite() {
+                            session.last_position_secs = p.max(0.0);
+                        }
+                    }
+                }
+                "last_queue_ids" => {
+                    if let Ok(ids) = serde_json::from_str::<Vec<i64>>(&v) {
+                        session.last_queue_ids = ids;
+                    }
+                }
+                _ => {}
             }
         }
         Ok(session)
@@ -736,18 +817,34 @@ impl Database {
         last_position_secs: f64,
         queue_ids: &[i64],
     ) -> SqlResult<()> {
-        self.set_setting("volume", &format!("{:.4}", volume.clamp(0.0, 1.0)))?;
-        self.set_setting("muted", if muted { "true" } else { "false" })?;
-        if let Some(id) = last_track_id {
-            self.set_setting("last_track_id", &id.to_string())?;
+        let safe_vol = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.8
+        };
+        let safe_pos = if last_position_secs.is_finite() {
+            last_position_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            stmt.execute(params!["volume", format!("{safe_vol:.4}")])?;
+            stmt.execute(params!["muted", if muted { "true" } else { "false" }])?;
+            if let Some(id) = last_track_id {
+                stmt.execute(params!["last_track_id", id.to_string()])?;
+            }
+            stmt.execute(params!["last_position_secs", format!("{safe_pos:.2}")])?;
+            if let Ok(json) = serde_json::to_string(queue_ids) {
+                stmt.execute(params!["last_queue_ids", json])?;
+            }
         }
-        self.set_setting(
-            "last_position_secs",
-            &format!("{:.2}", last_position_secs.max(0.0)),
-        )?;
-        if let Ok(json) = serde_json::to_string(queue_ids) {
-            self.set_setting("last_queue_ids", &json)?;
-        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -768,7 +865,7 @@ impl Database {
     }
 
     pub fn get_track_by_id(&self, id: i64) -> SqlResult<Option<Track>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "
             SELECT id, path, title, artist, album, album_artist, year,
@@ -800,7 +897,7 @@ impl Database {
         modified_at: i64,
     ) -> SqlResult<Option<Track>> {
         {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.lock_conn();
             conn.execute(
                 "
                 UPDATE tracks
@@ -836,6 +933,81 @@ impl Database {
         self.get_track_by_id(id)
     }
 
+    pub fn batch_update_track_metadata(
+        &self,
+        updates: &[BatchTrackMetadataUpdate<'_>],
+    ) -> SqlResult<Vec<Track>> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        {
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "
+                    UPDATE tracks
+                    SET title = ?2,
+                        artist = ?3,
+                        album = ?4,
+                        album_artist = ?5,
+                        year = ?6,
+                        track_number = ?7,
+                        disc_number = ?8,
+                        genre = ?9,
+                        location = ?10,
+                        cover_id = ?11,
+                        modified_at = ?12
+                    WHERE id = ?1
+                    ",
+                )?;
+                for u in updates {
+                    stmt.execute(params![
+                        u.id,
+                        u.title,
+                        u.artist,
+                        u.album,
+                        u.album_artist,
+                        u.year,
+                        u.track_number,
+                        u.disc_number,
+                        u.genre,
+                        u.location,
+                        u.cover_id,
+                        u.modified_at,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
+        let ids: Vec<i64> = updates.iter().map(|u| u.id).collect();
+        self.get_tracks_by_ids(&ids)
+    }
+
+    pub fn batch_update_track_covers(
+        &self,
+        updates: &[(i64, &str, i64)],
+    ) -> SqlResult<Vec<Track>> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        {
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE tracks SET cover_id = ?2, modified_at = ?3 WHERE id = ?1",
+                )?;
+                for &(id, cover_id, modified_at) in updates {
+                    stmt.execute(params![id, cover_id, modified_at])?;
+                }
+            }
+            tx.commit()?;
+        }
+        let ids: Vec<i64> = updates.iter().map(|&(id, _, _)| id).collect();
+        self.get_tracks_by_ids(&ids)
+    }
+
     pub fn get_tracks_in_same_album(&self, track: &Track) -> SqlResult<Vec<Track>> {
         let album_clean = track.album.trim();
         if album_clean.is_empty() || album_clean.eq_ignore_ascii_case("Unknown Album") {
@@ -850,7 +1022,7 @@ impl Database {
             .to_lowercase();
         let album_key = album_clean.to_lowercase();
 
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "
             SELECT id, path, title, artist, album, album_artist, year,
@@ -876,7 +1048,7 @@ impl Database {
         modified_at: i64,
     ) -> SqlResult<Option<Track>> {
         {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.lock_conn();
             conn.execute(
                 "UPDATE tracks SET cover_id = ?2, modified_at = ?3 WHERE id = ?1",
                 params![id, cover_id, modified_at],
@@ -886,37 +1058,68 @@ impl Database {
     }
 
     pub fn load_lastfm_config(&self) -> SqlResult<LastFmConfig> {
-        Ok(LastFmConfig {
-            api_key: self.get_setting("lastfm_api_key")?.unwrap_or_default(),
-            api_secret: self.get_setting("lastfm_api_secret")?.unwrap_or_default(),
-            session_key: self.get_setting("lastfm_session_key")?.unwrap_or_default(),
-            username: self.get_setting("lastfm_username")?.unwrap_or_default(),
-        })
+        let mut cfg = LastFmConfig::default();
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT key, value FROM settings WHERE key IN \
+             ('lastfm_api_key', 'lastfm_api_secret', 'lastfm_session_key', 'lastfm_username')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            match k.as_str() {
+                "lastfm_api_key" => cfg.api_key = v,
+                "lastfm_api_secret" => cfg.api_secret = v,
+                "lastfm_session_key" => cfg.session_key = v,
+                "lastfm_username" => cfg.username = v,
+                _ => {}
+            }
+        }
+        Ok(cfg)
     }
 
     pub fn save_lastfm_config(&self, config: &LastFmConfig) -> SqlResult<()> {
-        self.set_setting("lastfm_api_key", config.api_key.trim())?;
-        self.set_setting("lastfm_api_secret", config.api_secret.trim())?;
-        self.set_setting("lastfm_session_key", config.session_key.trim())?;
-        self.set_setting("lastfm_username", config.username.trim())?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            stmt.execute(params!["lastfm_api_key", config.api_key.trim()])?;
+            stmt.execute(params!["lastfm_api_secret", config.api_secret.trim()])?;
+            stmt.execute(params!["lastfm_session_key", config.session_key.trim()])?;
+            stmt.execute(params!["lastfm_username", config.username.trim()])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
     pub fn clear_lastfm_session(&self) -> SqlResult<()> {
-        self.set_setting("lastfm_session_key", "")?;
-        self.set_setting("lastfm_username", "")?;
-        self.set_setting("lastfm_rank_sync", "")?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM lastfm_top_artists", [])?;
-        conn.execute("DELETE FROM lastfm_top_tracks", [])?;
-        conn.execute("DELETE FROM lastfm_top_albums", [])?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            stmt.execute(params!["lastfm_session_key", ""])?;
+            stmt.execute(params!["lastfm_username", ""])?;
+            stmt.execute(params!["lastfm_rank_sync", ""])?;
+        }
+        tx.execute("DELETE FROM lastfm_top_artists", [])?;
+        tx.execute("DELETE FROM lastfm_top_tracks", [])?;
+        tx.execute("DELETE FROM lastfm_top_albums", [])?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn get_lastfm_status(&self) -> SqlResult<LastFmStatus> {
         let cfg = self.load_lastfm_config()?;
         let ranked_artists_count: usize = {
-            let conn = self.conn.lock().unwrap();
+            let conn = self.lock_conn();
             let c: i64 =
                 conn.query_row("SELECT COUNT(*) FROM lastfm_top_artists", [], |r| r.get(0))?;
             c as usize
@@ -943,7 +1146,7 @@ impl Database {
 
     pub fn replace_lastfm_top_artists(&self, entries: &[(String, u32, u64)]) -> SqlResult<()> {
         {
-            let mut conn = self.conn.lock().unwrap();
+            let mut conn = self.lock_conn();
             let tx = conn.transaction()?;
             tx.execute("DELETE FROM lastfm_top_artists", [])?;
             {
@@ -968,7 +1171,7 @@ impl Database {
 
     pub fn get_lastfm_artist_rank(&self, artist: &str) -> SqlResult<Option<(u32, u64)>> {
         let key = artist.trim().to_lowercase();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT rank, playcount FROM lastfm_top_artists WHERE artist_lower = ?1",
             params![key],
@@ -978,7 +1181,7 @@ impl Database {
     }
 
     pub fn replace_lastfm_top_tracks(&self, entries: &[(String, String, u32, u64)]) -> SqlResult<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM lastfm_top_tracks", [])?;
         {
@@ -1002,7 +1205,7 @@ impl Database {
     pub fn get_lastfm_track_rank(&self, artist: &str, track: &str) -> SqlResult<Option<(u32, u64)>> {
         let a_key = artist.trim().to_lowercase();
         let t_key = track.trim().to_lowercase();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT rank, playcount FROM lastfm_top_tracks WHERE artist_lower = ?1 AND track_lower = ?2",
             params![a_key, t_key],
@@ -1012,14 +1215,14 @@ impl Database {
     }
 
     pub fn has_lastfm_top_tracks(&self) -> SqlResult<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let c: i64 =
             conn.query_row("SELECT COUNT(*) FROM lastfm_top_tracks", [], |r| r.get(0))?;
         Ok(c > 0)
     }
 
     pub fn replace_lastfm_top_albums(&self, entries: &[(String, String, u32, u64)]) -> SqlResult<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM lastfm_top_albums", [])?;
         {
@@ -1043,7 +1246,7 @@ impl Database {
     pub fn get_lastfm_album_rank(&self, artist: &str, album: &str) -> SqlResult<Option<(u32, u64)>> {
         let a_key = artist.trim().to_lowercase();
         let al_key = album.trim().to_lowercase();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT rank, playcount FROM lastfm_top_albums WHERE artist_lower = ?1 AND album_lower = ?2",
             params![a_key, al_key],
@@ -1053,7 +1256,7 @@ impl Database {
     }
 
     pub fn has_lastfm_top_albums(&self) -> SqlResult<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let c: i64 =
             conn.query_row("SELECT COUNT(*) FROM lastfm_top_albums", [], |r| r.get(0))?;
         Ok(c > 0)
@@ -1264,5 +1467,40 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_folder_does_not_treat_underscores_or_percent_as_wildcards() {
+        let db = Database::open_in_memory().unwrap();
+        let f1 = db.add_folder("/music/rock_1").unwrap();
+        let _f2 = db.add_folder("/music/rockX1").unwrap();
+
+        let make = |path: &'static str, title: &'static str| NewTrack {
+            path,
+            title,
+            artist: "Band",
+            album: "Album",
+            album_artist: None,
+            year: Some(2020),
+            track_number: Some(1),
+            disc_number: Some(1),
+            genre: None,
+            location: None,
+            duration_secs: 180.0,
+            cover_id: None,
+            modified_at: 1,
+            replaygain_track_db: None,
+            replaygain_album_db: None,
+        };
+        db.upsert_track(&make("/music/rock_1/track_a.flac", "A"))
+            .unwrap();
+        db.upsert_track(&make("/music/rockX1/track_b.flac", "B"))
+            .unwrap();
+
+        db.remove_folder(f1.id).unwrap();
+
+        let remaining = db.get_all_tracks().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, "/music/rockX1/track_b.flac");
     }
 }

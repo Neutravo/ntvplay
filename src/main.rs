@@ -24,8 +24,13 @@ use crate::ui::stage::{
 
 fn main() {
     let paths = AppPaths::resolve();
-    let (core, event_rx) =
-        AppCore::bootstrap(paths).expect("Failed to bootstrap isolated GPUI music player backend");
+    let (core, event_rx) = match AppCore::bootstrap(paths) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Failed to bootstrap ntvplay backend: {err}");
+            std::process::exit(1);
+        }
+    };
     let core = Arc::new(core);
 
     gpui_platform::application()
@@ -68,12 +73,13 @@ fn main() {
             let (options, monitor_summary) = windowing::build_main_window_options(cx);
             #[cfg(target_os = "linux")]
             let target_monitor = monitor_summary.target_monitor.clone();
-            let core_clone = Arc::clone(&core);
-            let rx_clone = event_rx.clone();
-            cx.open_window(options, move |window, cx| {
-                cx.new(|cx| ImmersiveStageView::new(window, cx, core_clone, rx_clone, monitor_summary))
-            })
-            .expect("Failed to open GPUI-CE fullscreen immersive stage");
+            if let Err(err) = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| ImmersiveStageView::new(window, cx, core, event_rx, monitor_summary))
+            }) {
+                eprintln!("Failed to open GPUI-CE fullscreen immersive stage: {err}");
+                cx.quit();
+                return;
+            }
 
             #[cfg(target_os = "linux")]
             windowing::spawn_x11_monitor_fullscreen_enforcer(target_monitor);

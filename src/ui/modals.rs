@@ -1,5 +1,6 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
 
 use gpui::{
     BoxShadow, Context, KeyDownEvent, MouseButton, MouseDownEvent, Window, canvas, div, prelude::*,
@@ -13,17 +14,15 @@ use crate::ui::search_overlay::pop_last_word;
 use crate::ui::stage::ImmersiveStageView;
 
 #[derive(Clone, Debug, Default)]
-pub struct ModalInputBounds(pub Arc<Mutex<HashMap<&'static str, (f32, f32)>>>);
+pub struct ModalInputBounds(pub Rc<RefCell<HashMap<&'static str, (f32, f32)>>>);
 
 impl ModalInputBounds {
     fn record(&self, id: &'static str, text_left_x: f32, inner_width: f32) {
-        if let Ok(mut map) = self.0.lock() {
-            map.insert(id, (text_left_x, inner_width));
-        }
+        self.0.borrow_mut().insert(id, (text_left_x, inner_width));
     }
 
     fn get(&self, id: &'static str) -> Option<(f32, f32)> {
-        self.0.lock().ok().and_then(|map| map.get(id).copied())
+        self.0.borrow().get(id).copied()
     }
 }
 
@@ -33,6 +32,13 @@ pub enum ActiveModal {
     LastFm(LastFmModalState),
     TagEditor(TagEditorModalState),
     Hotkeys,
+}
+
+impl ActiveModal {
+    /// Returns `true` when closing the modal should be blocked to protect an in-flight disk write.
+    pub fn blocks_close(&self) -> bool {
+        matches!(self, ActiveModal::TagEditor(st) if st.saving)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -379,9 +385,11 @@ fn apply_text_command(
     cursor: &mut usize,
     key: &str,
     key_char: Option<&str>,
-    ctrl_or_meta: bool,
+    control: bool,
     alt: bool,
+    platform: bool,
 ) -> bool {
+    let ctrl_or_meta = (control && !alt) || platform;
     let char_len = target.chars().count();
     *cursor = (*cursor).min(char_len);
 
@@ -446,14 +454,16 @@ fn apply_text_command(
         return true;
     }
 
-    if !ctrl_or_meta && !alt {
+    // Accept printable text including macOS Option+<key> and Windows AltGr (<Ctrl+Alt>) symbols
+    let allow_printable = !platform && (!control || alt);
+    if allow_printable {
         let typed = if let Some(kc) = key_char {
             if !kc.is_empty() && !kc.chars().all(|c| c.is_control()) {
                 Some(kc)
             } else {
                 None
             }
-        } else if key == "space" {
+        } else if key == "space" && !control && !alt {
             Some(" ")
         } else {
             None
@@ -479,7 +489,7 @@ fn apply_text_key(
     let ctrl_or_meta = ks.modifiers.control || ks.modifiers.platform;
     let key = ks.key.as_str();
 
-    if ctrl_or_meta && key.eq_ignore_ascii_case("v") {
+    if ctrl_or_meta && !ks.modifiers.alt && key.eq_ignore_ascii_case("v") {
         if let Some(item) = cx.read_from_clipboard() {
             if let Some(text) = item.text() {
                 let sanitized: String = text
@@ -498,8 +508,9 @@ fn apply_text_key(
         cursor,
         key,
         ks.key_char.as_deref(),
-        ctrl_or_meta,
+        ks.modifiers.control,
         ks.modifiers.alt,
+        ks.modifiers.platform,
     )
 }
 
@@ -513,6 +524,13 @@ pub fn handle_modal_key_down(
     let key = ks.key.as_str();
 
     if key == "escape" {
+        if stage
+            .active_modal
+            .as_ref()
+            .is_some_and(ActiveModal::blocks_close)
+        {
+            return;
+        }
         stage.active_modal = None;
         cx.notify();
         return;
@@ -520,6 +538,9 @@ pub fn handle_modal_key_down(
 
     match stage.active_modal.as_mut() {
         Some(ActiveModal::LastFm(state)) => {
+            if state.busy {
+                return;
+            }
             if key == "tab" {
                 state.active_field = if ks.modifiers.shift {
                     state.active_field.prev()
@@ -540,6 +561,9 @@ pub fn handle_modal_key_down(
             }
         }
         Some(ActiveModal::TagEditor(state)) => {
+            if state.saving {
+                return;
+            }
             if key == "tab" {
                 state.active_field = if ks.modifiers.shift {
                     state.active_field.prev()
@@ -593,6 +617,13 @@ pub fn render_active_modal(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
+                if this
+                    .active_modal
+                    .as_ref()
+                    .is_some_and(ActiveModal::blocks_close)
+                {
+                    return;
+                }
                 this.active_modal = None;
                 cx.notify();
             }),
@@ -656,6 +687,13 @@ fn modal_shell(id: &'static str, max_w: f32, title: &'static str, cx: &mut Conte
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
+                                if this
+                                    .active_modal
+                                    .as_ref()
+                                    .is_some_and(ActiveModal::blocks_close)
+                                {
+                                    return;
+                                }
                                 this.active_modal = None;
                                 cx.notify();
                             }),
@@ -719,15 +757,17 @@ fn render_folders_modal(
                                         this.trigger_library_rescan(cx);
                                     }),
                                 ))
-                                .child(modal_secondary_btn(
-                                    "folders-import-legacy-btn",
-                                    "Import Tauri DB (RO)",
-                                    !busy,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.trigger_legacy_db_import(cx);
-                                    }),
-                                )),
+                                .when(stage.core.paths.legacy_tauri_db_path.is_some(), |row| {
+                                    row.child(modal_secondary_btn(
+                                        "folders-import-legacy-btn",
+                                        "Import Tauri DB (RO)",
+                                        !busy,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.trigger_legacy_db_import(cx);
+                                        }),
+                                    ))
+                                }),
                         ),
                 )
                 .child(
@@ -845,12 +885,10 @@ fn render_lastfm_modal(
 
     let has_token = st.pending_token.is_some();
     let busy = st.busy;
-    let secret_masked: String = if st.active_field == LastFmField::ApiSecret {
-        st.api_secret.clone()
-    } else if st.api_secret.is_empty() {
+    let secret_masked: String = if st.api_secret.is_empty() {
         String::new()
     } else {
-        "•".repeat(st.api_secret.chars().count().min(28))
+        "•".repeat(st.api_secret.chars().count())
     };
 
     modal_shell("lastfm-modal", 620.0, "Last.fm Integration", cx).child(
@@ -1344,10 +1382,10 @@ fn tag_field_row(
 }
 
 fn render_hotkeys_modal(cx: &mut Context<ImmersiveStageView>) -> impl IntoElement {
-    let left_sections = [
+    const LEFT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         (
             "PLAYBACK",
-            vec![
+            &[
                 ("Space / Stage Click", "Play / Pause"),
                 ("← / →", "Seek ±5 seconds"),
                 ("Ctrl + ← / →", "Previous / Next track"),
@@ -1358,7 +1396,7 @@ fn render_hotkeys_modal(cx: &mut Context<ImmersiveStageView>) -> impl IntoElemen
         ),
         (
             "INSTANT SEARCH",
-            vec![
+            &[
                 ("A–Z / / / Ctrl + K", "Open Instant Search"),
                 ("Ctrl + ← / →", "Switch Discography / Artists / Albums"),
                 ("↑ / ↓ / PgUp / PgDn", "Navigate results"),
@@ -1368,10 +1406,10 @@ fn render_hotkeys_modal(cx: &mut Context<ImmersiveStageView>) -> impl IntoElemen
         ),
     ];
 
-    let right_sections = [
+    const RIGHT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         (
             "STAGE & ATMOSPHERE",
-            vec![
+            &[
                 ("Mouse Wheel", "Adjust volumetric smoke speed"),
                 ("Vertical Left-Drag", "Adjust bass/treble flash intensity"),
                 ("Fast Drag Left / Right", "Next / Previous artist photo"),
@@ -1383,7 +1421,7 @@ fn render_hotkeys_modal(cx: &mut Context<ImmersiveStageView>) -> impl IntoElemen
         ),
         (
             "TYPOGRAPHY, TOOLS & WINDOW",
-            vec![
+            &[
                 ("Right-Click Stage Text", "Live font family & size menu"),
                 ("Drag Artist+Title", "Reposition Hero text block"),
                 ("Click Hero + Ctrl + ↑/↓", "Scale Hero text size"),
@@ -1410,7 +1448,7 @@ fn render_hotkeys_modal(cx: &mut Context<ImmersiveStageView>) -> impl IntoElemen
                             .flex()
                             .flex_col()
                             .gap(px(18.0))
-                            .children(left_sections.into_iter().map(|(title, items)| {
+                            .children(LEFT_SECTIONS.iter().map(|&(title, items)| {
                                 hotkey_group_card(title, items)
                             })),
                     )
@@ -1420,7 +1458,7 @@ fn render_hotkeys_modal(cx: &mut Context<ImmersiveStageView>) -> impl IntoElemen
                             .flex()
                             .flex_col()
                             .gap(px(18.0))
-                            .children(right_sections.into_iter().map(|(title, items)| {
+                            .children(RIGHT_SECTIONS.iter().map(|&(title, items)| {
                                 hotkey_group_card(title, items)
                             })),
                     ),
@@ -1437,7 +1475,10 @@ fn render_hotkeys_modal(cx: &mut Context<ImmersiveStageView>) -> impl IntoElemen
     )
 }
 
-fn hotkey_group_card(title: &'static str, rows: Vec<(&'static str, &'static str)>) -> impl IntoElement {
+fn hotkey_group_card(
+    title: &'static str,
+    rows: &[(&'static str, &'static str)],
+) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
@@ -1450,7 +1491,7 @@ fn hotkey_group_card(title: &'static str, rows: Vec<(&'static str, &'static str)
                 .mb(px(2.0))
                 .child(title),
         )
-        .children(rows.into_iter().map(|(keys, desc)| {
+        .children(rows.iter().map(|&(keys, desc)| {
             div()
                 .px(px(10.0))
                 .py(px(6.0))
@@ -1746,28 +1787,45 @@ mod tests {
         let mut s = "Synthpop".to_string();
         let mut cur = s.chars().count();
 
-        assert!(apply_text_command(&mut s, &mut cur, "home", None, false, false));
+        assert!(apply_text_command(&mut s, &mut cur, "home", None, false, false, false));
         assert_eq!(cur, 0);
 
-        assert!(apply_text_command(&mut s, &mut cur, "right", None, false, false));
-        assert!(apply_text_command(&mut s, &mut cur, "right", None, false, false));
+        assert!(apply_text_command(&mut s, &mut cur, "right", None, false, false, false));
+        assert!(apply_text_command(&mut s, &mut cur, "right", None, false, false, false));
         assert_eq!(cur, 2);
 
-        assert!(apply_text_command(&mut s, &mut cur, "x", Some("!"), false, false));
+        assert!(apply_text_command(&mut s, &mut cur, "x", Some("!"), false, false, false));
         assert_eq!(s, "Sy!nthpop");
         assert_eq!(cur, 3);
 
-        assert!(apply_text_command(&mut s, &mut cur, "backspace", None, false, false));
+        assert!(apply_text_command(&mut s, &mut cur, "backspace", None, false, false, false));
         assert_eq!(s, "Synthpop");
         assert_eq!(cur, 2);
 
-        assert!(apply_text_command(&mut s, &mut cur, "end", None, false, false));
+        assert!(apply_text_command(&mut s, &mut cur, "end", None, false, false, false));
         assert_eq!(cur, 8);
 
-        assert!(apply_text_command(&mut s, &mut cur, "left", None, false, false));
+        assert!(apply_text_command(&mut s, &mut cur, "left", None, false, false, false));
         assert_eq!(cur, 7);
-        assert!(apply_text_command(&mut s, &mut cur, "delete", None, false, false));
+        assert!(apply_text_command(&mut s, &mut cur, "delete", None, false, false, false));
         assert_eq!(s, "Synthpo");
         assert_eq!(cur, 7);
+    }
+
+    #[test]
+    fn accepts_macos_option_and_windows_altgr_printable_characters() {
+        let mut s = String::new();
+        let mut cur = 0;
+
+        // macOS Option+2 -> '@' (control=false, alt=true, platform=false)
+        assert!(apply_text_command(&mut s, &mut cur, "2", Some("@"), false, true, false));
+        // Windows AltGr+E -> '€' (control=true, alt=true, platform=false)
+        assert!(apply_text_command(&mut s, &mut cur, "e", Some("€"), true, true, false));
+        assert_eq!(s, "@€");
+
+        // Regular Ctrl+K and Cmd+K shortcuts must NOT insert characters
+        assert!(!apply_text_command(&mut s, &mut cur, "k", Some("k"), true, false, false));
+        assert!(!apply_text_command(&mut s, &mut cur, "k", Some("k"), false, false, true));
+        assert_eq!(s, "@€");
     }
 }

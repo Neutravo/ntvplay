@@ -1,6 +1,9 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui::{
-    BoxShadow, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Window, div, prelude::*, px,
-    rgb, rgba,
+    BoxShadow, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Window, canvas, div,
+    prelude::*, px, rgb, rgba,
 };
 
 use crate::backend::dsp::EQ_FREQUENCIES;
@@ -10,6 +13,43 @@ use crate::ui::stage::ImmersiveStageView;
 
 pub const OPTIONS_DRAWER_WIDTH: f32 = 380.0;
 pub const EQ_SLIDER_HEIGHT: f32 = 132.0;
+
+#[derive(Debug, Default)]
+struct OptionsBoundsInner {
+    eq_bands_y: [Option<(f32, f32)>; 10],
+    rotate_track_x: Option<(f32, f32)>,
+}
+
+/// Live painted screen-space bounds for sliders inside the Options drawer so hit-testing
+/// stays exact at any window height, DPI scale, or scroll offset.
+#[derive(Clone, Debug, Default)]
+pub struct OptionsSliderBounds(Rc<RefCell<OptionsBoundsInner>>);
+
+impl OptionsSliderBounds {
+    pub fn record_eq_band(&self, band: usize, top_y: f32, height: f32) {
+        if band < 10 && top_y.is_finite() && height.is_finite() && height > 1.0 {
+            self.0.borrow_mut().eq_bands_y[band] = Some((top_y, height));
+        }
+    }
+
+    pub fn eq_band_y(&self, band: usize) -> Option<(f32, f32)> {
+        if band < 10 {
+            self.0.borrow().eq_bands_y[band]
+        } else {
+            None
+        }
+    }
+
+    pub fn record_rotate_track(&self, left_x: f32, width: f32) {
+        if left_x.is_finite() && width.is_finite() && width > 1.0 {
+            self.0.borrow_mut().rotate_track_x = Some((left_x, width));
+        }
+    }
+
+    pub fn rotate_track_x(&self) -> Option<(f32, f32)> {
+        self.0.borrow().rotate_track_x
+    }
+}
 
 pub fn eq_band_label(freq: f64) -> &'static str {
     match freq as u32 {
@@ -92,6 +132,8 @@ pub fn render_options_drawer(
     let eq_gains = stage.dsp_settings.eq.bands;
     let is_eq_flat = eq_gains.iter().all(|g| g.abs() < 0.05);
     let rotate_ratio = ((stage.photo_rotate_secs.clamp(10, 60) - 10) as f32) / 50.0;
+    let rotate_bounds = stage.options_bounds.clone();
+    let eq_bounds = stage.options_bounds.clone();
 
     div()
         .id("options-drawer-panel")
@@ -169,10 +211,13 @@ pub fn render_options_drawer(
                         .child("✕"),
                 ),
         )
-        // 2. Main Sections Stack
+        // 2. Main Sections Stack (scrollable on smaller windows so 10-band EQ is never clipped)
         .child(
             div()
+                .id("options-drawer-scroll")
                 .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
                 .px(px(22.0))
                 .py(px(16.0))
                 .flex()
@@ -277,6 +322,7 @@ pub fn render_options_drawer(
                                 .child(
                                     div()
                                         .id("opt-rotate-slider")
+                                        .relative()
                                         .w_full()
                                         .h(px(22.0))
                                         .flex()
@@ -307,6 +353,19 @@ pub fn render_options_drawer(
                                                 }
                                             },
                                         ))
+                                        .child(
+                                            canvas(
+                                                |_, _, _| {},
+                                                move |bounds, _, _, _| {
+                                                    rotate_bounds.record_rotate_track(
+                                                        f32::from(bounds.origin.x),
+                                                        f32::from(bounds.size.width),
+                                                    );
+                                                },
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
                                         .child(
                                             div()
                                                 .w_full()
@@ -505,6 +564,8 @@ pub fn render_options_drawer(
                                         format!("{:.0}", gain)
                                     };
 
+                                    let band_bounds = eq_bounds.clone();
+
                                     div()
                                         .flex_1()
                                         .flex()
@@ -563,6 +624,21 @@ pub fn render_options_drawer(
                                                         }
                                                     },
                                                 ))
+                                                // Record actual painted bounds for exact hit-testing
+                                                .child(
+                                                    canvas(
+                                                        |_, _, _| {},
+                                                        move |bounds, _, _, _| {
+                                                            band_bounds.record_eq_band(
+                                                                band,
+                                                                f32::from(bounds.origin.y),
+                                                                f32::from(bounds.size.height),
+                                                            );
+                                                        },
+                                                    )
+                                                    .absolute()
+                                                    .inset_0(),
+                                                )
                                                 // Vertical rail
                                                 .child(
                                                     div()

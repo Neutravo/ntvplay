@@ -76,9 +76,9 @@ fn run_watcher_thread(
     let mut pending_rescan_since: Option<Instant> = None;
 
     loop {
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                WatcherCommand::RefreshFolders => {
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(WatcherCommand::RefreshFolders) => {
                     let desired: HashSet<PathBuf> = db
                         .get_folders()
                         .unwrap_or_default()
@@ -97,11 +97,21 @@ fn run_watcher_thread(
                     let to_add: Vec<PathBuf> =
                         desired.difference(&watched_paths).cloned().collect();
                     for path in to_add {
-                        if watcher.watch(Path::new(&path), RecursiveMode::Recursive).is_ok() {
-                            watched_paths.insert(path);
+                        match watcher.watch(Path::new(&path), RecursiveMode::Recursive) {
+                            Ok(()) => {
+                                watched_paths.insert(path);
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "Library watcher failed to watch `{}`: {err}",
+                                    path.display()
+                                );
+                            }
                         }
                     }
                 }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return,
             }
         }
 
@@ -116,7 +126,7 @@ fn run_watcher_thread(
                 pending_rescan_since = None;
                 if let Ok(result) = library::scan_all_folders(Some(&events), &db, &covers_dir) {
                     if result.added_or_updated > 0 || result.removed > 0 {
-                        let _ = events.try_send(BackendEvent::LibraryUpdated(result));
+                        let _ = events.send_blocking(BackendEvent::LibraryUpdated(result));
                     }
                 }
             }

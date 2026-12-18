@@ -98,7 +98,7 @@ fn build_tray_from_menu(menu: Menu) -> Result<tray_icon::TrayIcon, tray_icon::Er
 /// - Windows: dedicated Win32 message-loop thread (`GetMessageW` / `DispatchMessageW`).
 /// - macOS: initialized on the main AppKit thread (which GPUI already drives).
 pub fn spawn_system_tray() -> Receiver<TrayAction> {
-    let (tx, rx) = async_channel::unbounded::<TrayAction>();
+    let (tx, rx) = async_channel::bounded::<TrayAction>(32);
 
     #[cfg(target_os = "linux")]
     {
@@ -179,14 +179,14 @@ mod win32_loop {
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn GetMessageW(
+        unsafe fn GetMessageW(
             lp_msg: *mut Msg,
             h_wnd: isize,
             w_msg_filter_min: u32,
             w_msg_filter_max: u32,
         ) -> i32;
-        fn TranslateMessage(lp_msg: *const Msg) -> i32;
-        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+        unsafe fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        unsafe fn DispatchMessageW(lp_msg: *const Msg) -> isize;
     }
 
     pub fn run_message_loop() {
@@ -198,8 +198,18 @@ mod win32_loop {
             time: 0,
             pt: Point { x: 0, y: 0 },
         };
-        unsafe {
-            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+        loop {
+            // SAFETY: `msg` is a valid, stack-allocated `MSG` struct matching the Win32 ABI,
+            // and `h_wnd = 0` retrieves messages belonging to the current thread's message queue.
+            let res = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+            if res <= 0 {
+                if res < 0 {
+                    eprintln!("Win32 tray GetMessageW failed with error code {res}");
+                }
+                break;
+            }
+            // SAFETY: `msg` was initialized by a successful `GetMessageW` call on this thread.
+            unsafe {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

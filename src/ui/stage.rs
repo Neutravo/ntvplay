@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +32,7 @@ use crate::generated_fonts::GENERATED_FONTS;
 use crate::gpu::smoke_renderer::SmokeRendererHandle;
 use crate::ui::bottom_strip::render_bottom_strip;
 use crate::ui::dialogs;
-use crate::ui::grouping::BrowseTab;
+use crate::ui::grouping::{BrowseTab, LibrarySearchIndex};
 use crate::ui::hero_block::{HeroOffset, HeroTextAlign, clamp_hero_scale, render_hero_block};
 use crate::ui::lyrics_panel::render_lyrics_panel;
 use crate::ui::modals::{
@@ -39,8 +40,8 @@ use crate::ui::modals::{
     render_active_modal,
 };
 use crate::ui::options_drawer::{
-    EQ_SLIDER_HEIGHT, OPTIONS_DRAWER_WIDTH, render_options_drawer, render_options_edge_trigger,
-    x_ratio_to_rotate_secs, y_ratio_to_eq_db,
+    EQ_SLIDER_HEIGHT, OPTIONS_DRAWER_WIDTH, OptionsSliderBounds, render_options_drawer,
+    render_options_edge_trigger, x_ratio_to_rotate_secs, y_ratio_to_eq_db,
 };
 use crate::ui::photo_backdrop::{PhotoTransitionState, render_photo_backdrop};
 use crate::ui::photo_context_menu::{PhotoContextMenuState, render_photo_context_menu};
@@ -117,9 +118,10 @@ pub struct ImmersiveStageView {
     _tray_task: Task<()>,
     pending_single_click_task: Option<Task<()>>,
     pending_smoke_speed_save: Option<Task<()>>,
+    pending_rotate_secs_save: Option<Task<()>>,
+    pending_hero_scale_save: Option<Task<()>>,
     pending_options_close: Option<Task<()>>,
-    pending_dsp_save: Option<Task<()>>,
-    core: Arc<AppCore>,
+    pub(crate) core: Arc<AppCore>,
     quitting: Arc<AtomicBool>,
     window_hidden: Arc<AtomicBool>,
     target_monitor: Option<PhysicalMonitor>,
@@ -133,6 +135,7 @@ pub struct ImmersiveStageView {
     pub search: SearchOverlayState,
     pub dsp_settings: AudioDspSettings,
     pub options_open: bool,
+    pub options_bounds: OptionsSliderBounds,
     pub active_photo_dir: String,
     pub dragging_eq_band: Option<usize>,
     pub dragging_rotate_slider: bool,
@@ -141,7 +144,7 @@ pub struct ImmersiveStageView {
     last_artist_album_key: Option<String>,
     palette: DynamicPalette,
     cover_image: Option<Arc<RenderImage>>,
-    pending_cover_drop: Option<Arc<RenderImage>>,
+    pending_cover_drops: Vec<Arc<RenderImage>>,
     lyrics: Option<TrackLyrics>,
     lastfm_info: Option<LastFmTrackInfo>,
     is_love_updating: bool,
@@ -159,9 +162,11 @@ pub struct ImmersiveStageView {
     // Static right-anchored artist/album photo backdrop + 720ms Stage Strobe Cut
     photo_transition: PhotoTransitionState,
     artist_photo_index: usize,
+    saved_default_photo: Option<String>,
     pub photo_rotate_enabled: bool,
     pub photo_rotate_secs: u64,
     last_photo_rotate_at: Instant,
+    track_load_generation: u64,
     photo_load_generation: u64,
 
     // Interactive Hero block + Cascading TextContextMenu + Stage Photo Context Menu
@@ -174,7 +179,7 @@ pub struct ImmersiveStageView {
     pub committed_font_id: String,
     pub committed_variant_id: String,
     active_artist_font: Option<(String, String)>,
-    deleted_fonts: Vec<String>,
+    deleted_fonts: HashSet<String>,
     preview_font: Option<(String, String)>,
     text_menu: Option<TextContextMenuState>,
     photo_menu: Option<PhotoContextMenuState>,
@@ -250,6 +255,7 @@ impl ImmersiveStageView {
             .ok()
             .flatten()
             .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
             .map(clamp_hero_scale)
             .unwrap_or(1.0);
 
@@ -263,6 +269,7 @@ impl ImmersiveStageView {
             .ok()
             .flatten()
             .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.15, 4.5))
             .unwrap_or(1.0);
         smoke.controls.set_speed(smoke_speed);
@@ -273,6 +280,7 @@ impl ImmersiveStageView {
             .ok()
             .flatten()
             .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 2.6))
             .unwrap_or(1.0);
         smoke.controls.set_flash_intensity(flash_intensity);
@@ -307,6 +315,10 @@ impl ImmersiveStageView {
             if active && !this.window_active {
                 this.last_activated_at = Instant::now();
             }
+            if active {
+                this.window_hidden.store(false, Ordering::Relaxed);
+                this.smoke.controls.set_suspended(false);
+            }
             this.window_active = active;
             cx.notify();
         });
@@ -325,21 +337,9 @@ impl ImmersiveStageView {
         });
 
         // Periodic 1s check for automatic artist photo rotation when enabled
-        let (rot_tx, rot_rx) = async_channel::bounded::<()>(1);
-        thread::Builder::new()
-            .name("photo-rotate-ticker".into())
-            .spawn(move || {
-                loop {
-                    thread::sleep(Duration::from_secs(1));
-                    if rot_tx.send_blocking(()).is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok();
-
         let auto_rotate_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            while rot_rx.recv().await.is_ok() {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this
                     .update(cx, |view, cx| {
                         view.tick_auto_photo_rotation(cx);
@@ -358,7 +358,12 @@ impl ImmersiveStageView {
         let folders_count = core.db.get_folders().map(|f| f.len()).unwrap_or(0);
         let dsp_settings = core.db.load_dsp_settings().unwrap_or_default();
         let active_photo_dir = core.photo_repo.current_root().to_string_lossy().into_owned();
-        let deleted_fonts = core.db.get_deleted_fonts().unwrap_or_default();
+        let deleted_fonts: HashSet<String> = core
+            .db
+            .get_deleted_fonts()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let lastfm_status = core.db.get_lastfm_status().unwrap_or(LastFmStatus {
             has_api_key: false,
             has_api_secret: false,
@@ -384,7 +389,7 @@ impl ImmersiveStageView {
             }
         });
 
-        // Phase 6: Window close hides to system tray unless explicitly quitting (Ctrl+Q / Tray Quit)
+        // Window close hides to system tray unless explicitly quitting (Ctrl/Cmd+Q / Tray Quit)
         let quitting = Arc::new(AtomicBool::new(false));
         let window_hidden = Arc::new(AtomicBool::new(false));
         let target_monitor = monitor_summary.target_monitor.clone();
@@ -392,12 +397,14 @@ impl ImmersiveStageView {
         {
             let quitting_close = Arc::clone(&quitting);
             let hidden_close = Arc::clone(&window_hidden);
+            let smoke_close = Arc::clone(&smoke.controls);
             let target_close = target_monitor.clone();
             window.on_window_should_close(cx, move |window, _cx| {
-                if quitting_close.load(Ordering::SeqCst) {
+                if quitting_close.load(Ordering::Relaxed) {
                     true
                 } else {
-                    hidden_close.store(true, Ordering::SeqCst);
+                    hidden_close.store(true, Ordering::Relaxed);
+                    smoke_close.set_suspended(true);
                     hide_window_for_tray(window, target_close.clone());
                     false
                 }
@@ -409,9 +416,13 @@ impl ImmersiveStageView {
             while let Ok(action) = tray_rx.recv().await {
                 let toggle_args = this.update(cx, |view, cx| match action {
                     TrayAction::ToggleWindow => {
-                        let currently_hidden = view.window_hidden.load(Ordering::SeqCst);
+                        let currently_hidden = view.window_hidden.load(Ordering::Relaxed);
                         let next_visible = currently_hidden;
-                        view.window_hidden.store(!next_visible, Ordering::SeqCst);
+                        view.window_hidden.store(!next_visible, Ordering::Relaxed);
+                        view.smoke.controls.set_suspended(!next_visible);
+                        if next_visible {
+                            cx.notify();
+                        }
                         Some((next_visible, view.target_monitor.clone()))
                     }
                     TrayAction::PlayPause => {
@@ -427,7 +438,7 @@ impl ImmersiveStageView {
                         None
                     }
                     TrayAction::Quit => {
-                        view.quitting.store(true, Ordering::SeqCst);
+                        view.quitting.store(true, Ordering::Relaxed);
                         cx.quit();
                         None
                     }
@@ -458,8 +469,9 @@ impl ImmersiveStageView {
             _tray_task: tray_task,
             pending_single_click_task: None,
             pending_smoke_speed_save: None,
+            pending_rotate_secs_save: None,
+            pending_hero_scale_save: None,
             pending_options_close: None,
-            pending_dsp_save: None,
             core,
             quitting,
             window_hidden,
@@ -472,6 +484,7 @@ impl ImmersiveStageView {
             search,
             dsp_settings,
             options_open: false,
+            options_bounds: OptionsSliderBounds::default(),
             active_photo_dir,
             dragging_eq_band: None,
             dragging_rotate_slider: false,
@@ -480,21 +493,25 @@ impl ImmersiveStageView {
             last_artist_album_key: None,
             palette: DynamicPalette::default(),
             cover_image: None,
-            pending_cover_drop: None,
+            pending_cover_drops: Vec::new(),
             lyrics: None,
             lastfm_info: None,
             is_love_updating: false,
             scrobble_tick: 0,
             window_active: window.is_window_active(),
-            last_activated_at: Instant::now() - Duration::from_secs(2),
+            last_activated_at: Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .unwrap_or_else(Instant::now),
             close_btn_near: false,
             smoke,
             current_smoke_frame: None,
             photo_transition: PhotoTransitionState::new(),
             artist_photo_index: 0,
+            saved_default_photo: None,
             photo_rotate_enabled,
             photo_rotate_secs,
             last_photo_rotate_at: Instant::now(),
+            track_load_generation: 0,
             photo_load_generation: 0,
             hero_offset,
             hero_scale,
@@ -537,16 +554,25 @@ impl ImmersiveStageView {
             BackendEvent::PlaybackStateChanged(state) => {
                 let next_id = state.current_track.as_ref().map(|t| t.id);
                 let track_changed = next_id != self.active_track_id;
-                let maybe_track = state.current_track.clone();
+                let maybe_track = if track_changed {
+                    state.current_track.clone()
+                } else {
+                    None
+                };
                 self.core.media_bridge.sync_state(&state);
-                self.playback = state;
+                self.playback = (*state).clone();
                 if track_changed {
                     if let Some(track) = maybe_track {
                         self.on_track_changed(track, cx);
                     } else {
                         self.active_track_id = None;
+                        self.active_artist_font = None;
+                        self.saved_default_photo = None;
                         self.lyrics = None;
                         self.lastfm_info = None;
+                        if let Some(old_cover) = self.cover_image.take() {
+                            self.pending_cover_drops.push(old_cover);
+                        }
                         self.photo_transition.set_photo(None, None);
                     }
                 }
@@ -554,17 +580,7 @@ impl ImmersiveStageView {
             }
             BackendEvent::LibraryUpdated(res) => {
                 self.total_library_tracks = res.total_tracks;
-                if let Ok(tracks) = self.core.db.get_all_tracks() {
-                    self.total_library_tracks = tracks.len();
-                    self.search.update_library(tracks);
-                }
-                if let Ok(folders) = self.core.db.get_folders() {
-                    self.folders_count = folders.len();
-                    if let Some(ActiveModal::Folders(ref mut m)) = self.active_modal {
-                        m.folders = folders;
-                        m.busy = false;
-                    }
-                }
+                self.spawn_library_reload(cx);
                 cx.notify();
             }
             BackendEvent::LastFmScrobbled(_) => {
@@ -587,11 +603,49 @@ impl ImmersiveStageView {
         }
     }
 
+    fn spawn_library_reload(&mut self, cx: &mut Context<Self>) {
+        let db = Arc::clone(&self.core.db);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let tracks_idx = db
+                        .get_all_tracks()
+                        .ok()
+                        .map(|tracks| (tracks.len(), LibrarySearchIndex::from_tracks(tracks)));
+                    let folders = db.get_folders().ok();
+                    (tracks_idx, folders)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                let (tracks_idx, folders) = loaded;
+                if let Some((count, index)) = tracks_idx {
+                    view.total_library_tracks = count;
+                    view.search.apply_library_index(index);
+                }
+                if let Some(folders) = folders {
+                    view.folders_count = folders.len();
+                    if let Some(ActiveModal::Folders(ref mut m)) = view.active_modal {
+                        m.folders = folders;
+                        m.busy = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn on_track_changed(&mut self, track: Track, cx: &mut Context<Self>) {
         self.active_track_id = Some(track.id);
         self.lyrics_selection = None;
         self.is_selecting_lyrics = false;
         self.photo_menu = None;
+        self.text_menu = None;
+        self.preview_font = None;
+        self.preview_align = None;
+        self.saved_default_photo = None;
 
         // Apply per-artist default font if saved for this artist (and not permanently deleted)
         self.active_artist_font = self
@@ -600,7 +654,7 @@ impl ImmersiveStageView {
             .get_default_artist_font(&track.artist)
             .ok()
             .flatten()
-            .filter(|(fid, _)| !self.deleted_fonts.iter().any(|d| d == fid));
+            .filter(|(fid, _)| !self.deleted_fonts.contains(fid.as_str()));
 
         let aa_key = format!(
             "{}::{}",
@@ -614,8 +668,10 @@ impl ImmersiveStageView {
         }
 
         let photo_idx = self.artist_photo_index;
+        self.track_load_generation = self.track_load_generation.wrapping_add(1);
+        let track_gen = self.track_load_generation;
         self.photo_load_generation = self.photo_load_generation.wrapping_add(1);
-        let generation = self.photo_load_generation;
+        let photo_gen = self.photo_load_generation;
 
         let core = Arc::clone(&self.core);
         let smoke_controls = Arc::clone(&self.smoke.controls);
@@ -624,6 +680,7 @@ impl ImmersiveStageView {
             palette: DynamicPalette,
             cover: Option<Arc<RenderImage>>,
             lyrics: Option<TrackLyrics>,
+            saved_default_photo: Option<String>,
         }
 
         struct RemoteTrackAssets {
@@ -635,10 +692,11 @@ impl ImmersiveStageView {
         let (local_tx, local_rx) = async_channel::bounded::<LocalTrackAssets>(1);
         let (remote_tx, remote_rx) = async_channel::bounded::<RemoteTrackAssets>(1);
         thread::spawn(move || {
-            // 1. Cover image + DynamicPalette + local lyrics (instant, zero network latency)
+            // 1. Cover image + DynamicPalette + local lyrics + default artist photo (zero network latency)
             let cover_path = track
                 .cover_id
                 .as_deref()
+                .filter(|cid| library::is_safe_cover_id(cid))
                 .map(|cid| core.paths.covers_dir.join(cid))
                 .filter(|p| p.is_file());
             let palette = cover_path
@@ -648,11 +706,17 @@ impl ImmersiveStageView {
             smoke_controls.set_palette(palette.smoke);
             let cover = cover_path.as_deref().and_then(decode_bgra_render_image);
             let lyrics = lyrics::load_track_lyrics(&track.path);
+            let saved_default_photo = core
+                .db
+                .get_default_artist_photo(&track.artist)
+                .ok()
+                .flatten();
 
             let _ = local_tx.send_blocking(LocalTrackAssets {
                 palette,
                 cover,
                 lyrics,
+                saved_default_photo,
             });
 
             // 2. Last.fm metrics + local/staged artist/album photos
@@ -687,23 +751,28 @@ impl ImmersiveStageView {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(local) = local_rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
-                    if view.photo_load_generation != generation {
+                    if view.track_load_generation != track_gen {
                         return;
                     }
                     view.palette = local.palette;
-                    view.pending_cover_drop = view.cover_image.replace_or_clear(local.cover);
+                    if let Some(old_cover) = std::mem::replace(&mut view.cover_image, local.cover) {
+                        view.pending_cover_drops.push(old_cover);
+                    }
                     view.lyrics = local.lyrics;
+                    view.saved_default_photo = local.saved_default_photo;
                     cx.notify();
                 });
             }
             if let Ok(remote) = remote_rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
-                    if view.photo_load_generation != generation {
+                    if view.track_load_generation != track_gen {
                         return;
                     }
                     view.lastfm_info = Some(remote.lastfm);
-                    view.photo_transition
-                        .set_photo(remote.photo_key, remote.photo_img);
+                    if view.photo_load_generation == photo_gen {
+                        view.photo_transition
+                            .set_photo(remote.photo_key, remote.photo_img);
+                    }
                     cx.notify();
                 });
             }
@@ -741,7 +810,7 @@ impl ImmersiveStageView {
     }
 
     fn tick_auto_photo_rotation(&mut self, cx: &mut Context<Self>) {
-        if !self.photo_rotate_enabled {
+        if !self.photo_rotate_enabled || self.photo_menu.is_some() {
             return;
         }
         let photos_len = self
@@ -768,6 +837,9 @@ impl ImmersiveStageView {
         let len = info.artist_photos.len();
         if len <= 1 {
             return;
+        }
+        if let Some(ref mut m) = self.photo_menu {
+            m.confirm_delete_rel = None;
         }
         let next_idx = ((self.artist_photo_index as isize + delta).rem_euclid(len as isize)) as usize;
         self.artist_photo_index = next_idx;
@@ -816,7 +888,7 @@ impl ImmersiveStageView {
             .map(|i| i.can_love)
             .unwrap_or(false);
         if !can_love {
-            self.show_notice("Connect Last.fm account (Phase 5 Options) to Love tracks", cx);
+            self.show_notice("Connect your Last.fm account in Options to Love tracks", cx);
             return;
         }
         let prev_loved = self
@@ -832,6 +904,7 @@ impl ImmersiveStageView {
         }
         cx.notify();
 
+        let track_id = track.id;
         let core = Arc::clone(&self.core);
         let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
         thread::spawn(move || {
@@ -850,8 +923,10 @@ impl ImmersiveStageView {
                 let _ = this.update(cx, |view, cx| {
                     view.is_love_updating = false;
                     if let Err(err) = res {
-                        if let Some(ref mut info) = view.lastfm_info {
-                            info.user_loved = prev_loved;
+                        if view.active_track_id == Some(track_id) {
+                            if let Some(ref mut info) = view.lastfm_info {
+                                info.user_loved = prev_loved;
+                            }
                         }
                         view.show_notice(format!("Last.fm love failed: {err}"), cx);
                     }
@@ -942,7 +1017,7 @@ impl ImmersiveStageView {
                     let _ = self
                         .core
                         .audio
-                        .send(AudioCommand::RefreshTrackMetadata(fresh.clone()));
+                        .send(AudioCommand::RefreshTrackMetadata(Box::new(fresh.clone())));
                 }
                 self.on_track_changed(fresh, cx);
             }
@@ -995,22 +1070,18 @@ impl ImmersiveStageView {
     }
 
     pub fn schedule_options_close(&mut self, cx: &mut Context<Self>) {
-        let (tx, rx) = async_channel::bounded::<()>(1);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(180));
-            let _ = tx.send_blocking(());
-        });
         self.pending_options_close = Some(cx.spawn(
             async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                if rx.recv().await.is_ok() {
-                    let _ = this.update(cx, |view, cx| {
-                        view.pending_options_close = None;
-                        if view.dragging_eq_band.is_none() && !view.dragging_rotate_slider {
-                            view.options_open = false;
-                            cx.notify();
-                        }
-                    });
-                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.pending_options_close = None;
+                    if view.dragging_eq_band.is_none() && !view.dragging_rotate_slider {
+                        view.options_open = false;
+                        cx.notify();
+                    }
+                });
             },
         ));
     }
@@ -1035,17 +1106,31 @@ impl ImmersiveStageView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let vw = f32::from(window.viewport_size().width).max(OPTIONS_DRAWER_WIDTH);
-        let track_left = vw - OPTIONS_DRAWER_WIDTH + 22.0;
-        let track_width = (OPTIONS_DRAWER_WIDTH - 44.0).max(40.0);
-        let ratio = (mouse_x - track_left) / track_width;
+        let (track_left, track_width) = self.options_bounds.rotate_track_x().unwrap_or_else(|| {
+            let vw = f32::from(window.viewport_size().width).max(OPTIONS_DRAWER_WIDTH);
+            (
+                vw - OPTIONS_DRAWER_WIDTH + 22.0,
+                (OPTIONS_DRAWER_WIDTH - 44.0).max(40.0),
+            )
+        });
+        let ratio = (mouse_x - track_left) / track_width.max(1.0);
         let secs = x_ratio_to_rotate_secs(ratio);
         if secs != self.photo_rotate_secs {
             self.photo_rotate_secs = secs;
-            let _ = self
-                .core
-                .db
-                .set_ui_setting("photo-rotate-secs", &secs.to_string());
+            let db = Arc::clone(&self.core.db);
+            let value = secs.to_string();
+            self.pending_rotate_secs_save = Some(cx.spawn(
+                async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = db.set_ui_setting("photo-rotate-secs", &value);
+                        })
+                        .await;
+                },
+            ));
             cx.notify();
         }
     }
@@ -1054,6 +1139,7 @@ impl ImmersiveStageView {
         let Some(track) = self.playback.current_track.clone() else {
             return;
         };
+        let track_id = track.id;
         let core = Arc::clone(&self.core);
         let title = if is_album {
             "Select Album Photo"
@@ -1085,18 +1171,23 @@ impl ImmersiveStageView {
             if let Ok(Some(result)) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| match result {
                     Ok(photos) => {
-                        if let Some(ref mut info) = view.lastfm_info {
-                            info.artist_photos = photos.clone();
-                        }
-                        if !photos.is_empty() {
-                            view.artist_photo_index = photos.len() - 1;
-                            view.load_artist_photo_async(photos[view.artist_photo_index].clone(), cx);
+                        if view.active_track_id == Some(track_id) {
+                            if let Some(ref mut info) = view.lastfm_info {
+                                info.artist_photos = photos.clone();
+                            }
+                            if !photos.is_empty() {
+                                view.artist_photo_index = photos.len() - 1;
+                                view.load_artist_photo_async(
+                                    photos[view.artist_photo_index].clone(),
+                                    cx,
+                                );
+                            }
                         }
                         view.show_notice(
                             if is_album {
-                                "Album photo added to isolated staging"
+                                "Album photo added"
                             } else {
-                                "Artist photo added to isolated staging"
+                                "Artist photo added"
                             },
                             cx,
                         );
@@ -1113,7 +1204,7 @@ impl ImmersiveStageView {
     pub fn cycle_stage_font_family(&mut self, delta: isize, cx: &mut Context<Self>) {
         let available: Vec<_> = GENERATED_FONTS
             .iter()
-            .filter(|f| !self.deleted_fonts.iter().any(|d| d == f.id))
+            .filter(|f| !self.deleted_fonts.contains(f.id))
             .collect();
         if available.is_empty() {
             return;
@@ -1158,11 +1249,12 @@ impl ImmersiveStageView {
         if band >= 10 {
             return;
         }
-        // Estimate the vertical track top inside the Options drawer (anchored from bottom footer)
-        let vh = f32::from(window.viewport_size().height).max(600.0);
-        let track_bottom = vh - 68.0;
-        let track_top = (track_bottom - EQ_SLIDER_HEIGHT).max(200.0);
-        let ratio = (mouse_y - track_top) / EQ_SLIDER_HEIGHT;
+        let (track_top, track_height) = self.options_bounds.eq_band_y(band).unwrap_or_else(|| {
+            let vh = f32::from(window.viewport_size().height).max(600.0);
+            let track_bottom = vh - 68.0;
+            ((track_bottom - EQ_SLIDER_HEIGHT).max(200.0), EQ_SLIDER_HEIGHT)
+        });
+        let ratio = (mouse_y - track_top) / track_height.max(1.0);
         let db = y_ratio_to_eq_db(ratio);
 
         if (self.dsp_settings.eq.bands[band] - db).abs() >= 0.05 {
@@ -1181,27 +1273,11 @@ impl ImmersiveStageView {
 
     fn apply_dsp_settings(&mut self, cx: &mut Context<Self>) {
         let next = self.dsp_settings.clone();
+        // AudioEngine persists DSP settings off-thread via its coalescing PersistWorker.
         let _ = self
             .core
             .audio
-            .send(AudioCommand::UpdateDspSettings(next.clone()));
-
-        // Debounce SQLite persistence off the UI thread (300ms)
-        let db = Arc::clone(&self.core.db);
-        let (tx, rx) = async_channel::bounded::<()>(1);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            let _ = tx.send_blocking(());
-        });
-        self.pending_dsp_save = Some(cx.spawn(
-            async move |_this: WeakEntity<Self>, _cx: &mut AsyncApp| {
-                if rx.recv().await.is_ok() {
-                    thread::spawn(move || {
-                        let _ = db.save_dsp_settings(&next);
-                    });
-                }
-            },
-        ));
+            .send(AudioCommand::UpdateDspSettings(next));
         cx.notify();
     }
 
@@ -1286,18 +1362,39 @@ impl ImmersiveStageView {
             m.status_message = Some("Scanning music folders...".to_string());
         }
         let core = Arc::clone(&self.core);
+        let (err_tx, err_rx) = async_channel::bounded::<String>(1);
         thread::Builder::new()
             .name("manual-library-scan".to_string())
             .spawn(move || {
-                if let Ok(res) = library::scan_all_folders(
+                match library::scan_all_folders(
                     Some(&core.event_tx),
                     &core.db,
                     &core.paths.covers_dir,
                 ) {
-                    let _ = core.event_tx.try_send(BackendEvent::LibraryUpdated(res));
+                    Ok(res) => {
+                        let _ = core
+                            .event_tx
+                            .send_blocking(BackendEvent::LibraryUpdated(res));
+                    }
+                    Err(err) => {
+                        let _ = err_tx.send_blocking(err);
+                    }
                 }
             })
             .ok();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(err) = err_rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.scan_progress = None;
+                    if let Some(ActiveModal::Folders(ref mut m)) = view.active_modal {
+                        m.busy = false;
+                        m.status_message = Some(format!("Scan failed: {err}"));
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1316,6 +1413,9 @@ impl ImmersiveStageView {
         let Some(ActiveModal::LastFm(ref mut st)) = self.active_modal else {
             return;
         };
+        if st.busy {
+            return;
+        }
         let existing = self.core.db.load_lastfm_config().unwrap_or_default();
         let next = LastFmConfig {
             api_key: st.api_key.trim().to_string(),
@@ -1341,6 +1441,9 @@ impl ImmersiveStageView {
         let Some(ActiveModal::LastFm(ref mut st)) = self.active_modal else {
             return;
         };
+        if st.busy {
+            return;
+        }
         let key = st.api_key.trim().to_string();
         let secret = st.api_secret.trim().to_string();
         st.busy = true;
@@ -1381,6 +1484,9 @@ impl ImmersiveStageView {
         let Some(ActiveModal::LastFm(ref mut st)) = self.active_modal else {
             return;
         };
+        if st.busy {
+            return;
+        }
         let Some(token) = st.pending_token.clone() else {
             return;
         };
@@ -1444,6 +1550,9 @@ impl ImmersiveStageView {
         let Some(ActiveModal::LastFm(ref mut st)) = self.active_modal else {
             return;
         };
+        if st.busy {
+            return;
+        }
         st.busy = true;
         st.feedback = Some((false, "Syncing all-time artist rankings...".to_string()));
         cx.notify();
@@ -1542,6 +1651,9 @@ impl ImmersiveStageView {
         let Some(ActiveModal::TagEditor(ref mut st)) = self.active_modal else {
             return;
         };
+        if st.saving {
+            return;
+        }
         let update = match st.to_update(apply_to_album) {
             Ok(u) => u,
             Err(err) => {
@@ -1668,6 +1780,7 @@ impl ImmersiveStageView {
             return;
         };
         let _ = self.core.db.set_default_artist_photo(&artist, &current_rel);
+        self.saved_default_photo = Some(current_rel.clone());
         if let Some(ref mut info) = self.lastfm_info {
             if let Some(pos) = info.artist_photos.iter().position(|p| p == &current_rel) {
                 if pos > 0 {
@@ -1682,28 +1795,30 @@ impl ImmersiveStageView {
     }
 
     pub fn handle_delete_current_photo_click(&mut self, cx: &mut Context<Self>) {
-        let confirmed = self
-            .photo_menu
-            .as_ref()
-            .map(|m| m.confirm_delete)
-            .unwrap_or(false);
-        if !confirmed {
-            if let Some(ref mut m) = self.photo_menu {
-                m.confirm_delete = true;
-            }
-            cx.notify();
-            return;
-        }
-
         let Some(current_rel) = self.current_photo_rel() else {
             self.photo_menu = None;
             cx.notify();
             return;
         };
+        let confirmed = self
+            .photo_menu
+            .as_ref()
+            .is_some_and(|m| m.confirm_delete_rel.as_deref() == Some(current_rel.as_str()));
+        if !confirmed {
+            if let Some(ref mut m) = self.photo_menu {
+                m.confirm_delete_rel = Some(current_rel);
+            }
+            cx.notify();
+            return;
+        }
+
         self.photo_menu = None;
 
         match self.core.photo_repo.delete_photo_permanently(&current_rel) {
             Ok(_) => {
+                if self.saved_default_photo.as_deref() == Some(current_rel.as_str()) {
+                    self.saved_default_photo = None;
+                }
                 if let Some(ref mut info) = self.lastfm_info {
                     info.artist_photos.retain(|p| p != &current_rel);
                     if info.artist_photos.is_empty() {
@@ -1743,19 +1858,6 @@ impl ImmersiveStageView {
     }
 
     pub fn handle_delete_current_font_click(&mut self, cx: &mut Context<Self>) {
-        let confirmed = self
-            .text_menu
-            .as_ref()
-            .map(|m| m.confirm_delete_font)
-            .unwrap_or(false);
-        if !confirmed {
-            if let Some(ref mut m) = self.text_menu {
-                m.confirm_delete_font = true;
-            }
-            cx.notify();
-            return;
-        }
-
         let target_fid = self.active_font_pair().0.to_string();
         if is_protected_ui_font(&target_fid) {
             self.close_text_context_menu(cx);
@@ -1763,9 +1865,21 @@ impl ImmersiveStageView {
             return;
         }
 
+        let confirmed = self
+            .text_menu
+            .as_ref()
+            .is_some_and(|m| m.confirm_delete_font_id.as_deref() == Some(target_fid.as_str()));
+        if !confirmed {
+            if let Some(ref mut m) = self.text_menu {
+                m.confirm_delete_font_id = Some(target_fid);
+            }
+            cx.notify();
+            return;
+        }
+
         let remaining_after = GENERATED_FONTS
             .iter()
-            .filter(|f| f.id != target_fid && !self.deleted_fonts.iter().any(|d| d == f.id))
+            .filter(|f| f.id != target_fid && !self.deleted_fonts.contains(f.id))
             .count();
         if remaining_after == 0 {
             self.close_text_context_menu(cx);
@@ -1776,15 +1890,15 @@ impl ImmersiveStageView {
         match delete_font_permanently(&target_fid) {
             Ok(_) => {
                 if let Ok(updated_deleted) = self.core.db.add_deleted_font(&target_fid) {
-                    self.deleted_fonts = updated_deleted;
-                } else if !self.deleted_fonts.iter().any(|d| d == &target_fid) {
-                    self.deleted_fonts.push(target_fid.clone());
+                    self.deleted_fonts = updated_deleted.into_iter().collect();
+                } else {
+                    self.deleted_fonts.insert(target_fid.clone());
                 }
 
                 // Switch away to the first available non-deleted font
                 if let Some(fallback) = GENERATED_FONTS
                     .iter()
-                    .find(|f| !self.deleted_fonts.iter().any(|d| d == f.id))
+                    .find(|f| !self.deleted_fonts.contains(f.id))
                 {
                     if self.committed_font_id == target_fid {
                         self.committed_font_id = fallback.id.to_string();
@@ -1920,7 +2034,9 @@ impl ImmersiveStageView {
                     &core.db,
                     &core.paths.covers_dir,
                 ) {
-                    let _ = core.event_tx.try_send(BackendEvent::LibraryUpdated(res));
+                    let _ = core
+                        .event_tx
+                        .send_blocking(BackendEvent::LibraryUpdated(res));
                 }
             }
             let dropped_tracks = if !loose_files.is_empty() {
@@ -1981,10 +2097,20 @@ impl ImmersiveStageView {
 
     pub fn adjust_hero_scale(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.hero_scale = clamp_hero_scale(self.hero_scale + delta);
-        let _ = self
-            .core
-            .db
-            .set_ui_setting("hero-scale", &format!("{:.2}", self.hero_scale));
+        let db = Arc::clone(&self.core.db);
+        let formatted = format!("{:.2}", self.hero_scale);
+        self.pending_hero_scale_save = Some(cx.spawn(
+            async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = db.set_ui_setting("hero-scale", &formatted);
+                    })
+                    .await;
+            },
+        ));
         cx.notify();
     }
 
@@ -2415,19 +2541,15 @@ impl ImmersiveStageView {
                     self.open_tag_editor_modal(cx);
                 } else {
                     let audio = Arc::clone(&self.core.audio);
-                    let (tx, rx) = async_channel::bounded::<()>(1);
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_millis(220));
-                        let _ = tx.send_blocking(());
-                    });
                     self.pending_single_click_task = Some(cx.spawn(
                         async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                            if rx.recv().await.is_ok() {
-                                let _ = this.update(cx, |view, _| {
-                                    view.pending_single_click_task = None;
-                                    let _ = audio.send(AudioCommand::TogglePause);
-                                });
-                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(220))
+                                .await;
+                            let _ = this.update(cx, |view, _| {
+                                view.pending_single_click_task = None;
+                                let _ = audio.send(AudioCommand::TogglePause);
+                            });
                         },
                     ));
                 }
@@ -2439,19 +2561,22 @@ impl ImmersiveStageView {
 
     pub fn play_search_selection(
         &mut self,
-        selected_track: Track,
-        custom_queue: Option<Vec<Track>>,
+        selected_track: Arc<Track>,
+        custom_queue: Option<Arc<[Arc<Track>]>>,
         cx: &mut Context<Self>,
     ) {
-        let queue = custom_queue.unwrap_or_else(|| self.search.discography.nav_tracks.clone());
-        let start_index = queue
+        let queue_slice: &[Arc<Track>] = match custom_queue.as_deref() {
+            Some(q) => q,
+            None => &self.search.discography.nav_tracks,
+        };
+        let start_index = queue_slice
             .iter()
             .position(|t| t.id == selected_track.id)
             .unwrap_or(0);
-        let safe_queue = if queue.is_empty() {
-            vec![selected_track]
+        let safe_queue: Vec<Track> = if queue_slice.is_empty() {
+            vec![(*selected_track).clone()]
         } else {
-            queue
+            queue_slice.iter().map(|t| (**t).clone()).collect()
         };
         let safe_index = start_index.min(safe_queue.len().saturating_sub(1));
 
@@ -2477,16 +2602,18 @@ impl ImmersiveStageView {
                 }
             }
             BrowseTab::Artists => {
-                if let Some(artist) = self.search.groups.get(idx).cloned() {
-                    self.search.set_query(artist.name);
+                if let Some(artist) = self.search.groups.get(idx) {
+                    let name = artist.name.clone();
+                    self.search.set_query(name);
                     self.search.set_tab(BrowseTab::Discography);
                     cx.notify();
                 }
             }
             BrowseTab::Albums => {
-                if let Some(entry) = self.search.flat_albums.get(idx).cloned() {
+                if let Some(entry) = self.search.flat_albums.get(idx) {
                     if let Some(first) = entry.album.tracks.first().cloned() {
-                        self.play_search_selection(first, Some(entry.album.tracks), cx);
+                        let q = Arc::clone(&entry.album.tracks);
+                        self.play_search_selection(first, Some(q), cx);
                     }
                 }
             }
@@ -2515,7 +2642,7 @@ impl ImmersiveStageView {
         }
 
         let ks = &event.keystroke;
-        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+        if ks.modifiers.platform || (ks.modifiers.control && !ks.modifiers.alt) {
             return;
         }
 
@@ -2574,18 +2701,16 @@ impl ImmersiveStageView {
         // Debounce SQLite persistence off the UI thread (350 ms after last wheel tick)
         let db = Arc::clone(&self.core.db);
         let formatted = format!("{next:.3}");
-        let (tx, rx) = async_channel::bounded::<()>(1);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(350));
-            let _ = tx.send_blocking(());
-        });
         self.pending_smoke_speed_save = Some(cx.spawn(
-            async move |_this: WeakEntity<Self>, _cx: &mut AsyncApp| {
-                if rx.recv().await.is_ok() {
-                    thread::spawn(move || {
+            async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                cx.background_executor()
+                    .spawn(async move {
                         let _ = db.set_ui_setting("smoke-speed", &formatted);
-                    });
-                }
+                    })
+                    .await;
             },
         ));
         cx.notify();
@@ -2613,7 +2738,7 @@ impl Render for ImmersiveStageView {
         self.smoke.controls.set_viewport_size(vw, vh);
 
         // Clean up displaced GPU atlas textures (O(1) VRAM!)
-        if let Some(old_cover) = self.pending_cover_drop.take() {
+        for old_cover in self.pending_cover_drops.drain(..) {
             let _ = window.drop_image(old_cover);
         }
         self.photo_transition.gc_atlas(window);
@@ -2632,13 +2757,15 @@ impl Render for ImmersiveStageView {
             }
         }
 
-        // Continuous 60fps concert smoke + strobe/Ken Burns animation loop
-        window.request_animation_frame();
+        // Continuous 60fps concert smoke + strobe/Ken Burns animation loop (paused while hidden in tray)
+        if !self.window_hidden.load(Ordering::Relaxed) {
+            window.request_animation_frame();
+        }
 
         let (active_fid, active_vid) = self.active_font_pair();
         let (_, variant_spec) = resolve_font_variant(active_fid, Some(active_vid));
         let smoke_frame = self.current_smoke_frame.clone();
-        let track_opt = self.playback.current_track.clone();
+        let has_track = self.playback.current_track.is_some();
         let notice_opt = self.transient_notice.as_ref().map(|(m, _)| m.clone());
 
         let key_ctx = if self.active_modal.is_some() {
@@ -2651,7 +2778,6 @@ impl Render for ImmersiveStageView {
         let scan_pill_text = self.scan_progress.as_ref().map(|sp| {
             format!("Scanning library: {} / {} files", sp.scanned, sp.total)
         });
-        let active_modal_clone = self.active_modal.clone();
         let drop_view = cx.entity().clone();
 
         div()
@@ -2680,7 +2806,7 @@ impl Render for ImmersiveStageView {
                 window.toggle_fullscreen();
             }))
             .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
-                this.quitting.store(true, Ordering::SeqCst);
+                this.quitting.store(true, Ordering::Relaxed);
                 cx.quit();
             }))
             .on_action(cx.listener(|this, _: &OpenSearch, _, cx| {
@@ -2766,8 +2892,14 @@ impl Render for ImmersiveStageView {
                     this.photo_menu = None;
                     cx.notify();
                 } else if this.active_modal.is_some() {
-                    this.active_modal = None;
-                    cx.notify();
+                    if !this
+                        .active_modal
+                        .as_ref()
+                        .is_some_and(ActiveModal::blocks_close)
+                    {
+                        this.active_modal = None;
+                        cx.notify();
+                    }
                 } else if this.options_open {
                     this.close_options_drawer(cx);
                 } else if this.search.is_open {
@@ -2797,7 +2929,7 @@ impl Render for ImmersiveStageView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_global_mouse_up))
             .on_scroll_wheel(cx.listener(Self::handle_stage_wheel))
             // Layer 1: Static right-anchored Artist / Album Photo Backdrop + 720ms Stage Strobe Cut
-            .when(track_opt.is_some(), |root| {
+            .when(has_track, |root| {
                 root.child(render_photo_backdrop(&self.photo_transition))
             })
             // Layer 2: Persistent Full-Viewport Volumetric WGSL Concert Smoke OVER the artist photo
@@ -2823,28 +2955,7 @@ impl Render for ImmersiveStageView {
                 ),
             )
             // Layer 3: Active Track Stage Elements OR Empty/Ready State
-            .child(if let Some(ref track) = track_opt {
-                let text_menu_clone = self.text_menu.clone();
-                let photo_menu_clone = self.photo_menu.clone();
-                let (active_committed_fid, active_committed_vid) = match self.active_artist_font {
-                    Some((ref f, ref v)) => (f.clone(), v.clone()),
-                    None => (
-                        self.committed_font_id.clone(),
-                        self.committed_variant_id.clone(),
-                    ),
-                };
-                let current_photo_rel = self.current_photo_rel();
-                let saved_default_photo = self
-                    .core
-                    .db
-                    .get_default_artist_photo(&track.artist)
-                    .ok()
-                    .flatten();
-                let is_default_photo = current_photo_rel.is_some()
-                    && current_photo_rel == saved_default_photo;
-                let has_photo = current_photo_rel.is_some();
-                let deleted_fonts_clone = self.deleted_fonts.clone();
-
+            .child(if let Some(ref track) = self.playback.current_track {
                 div()
                     .size_full()
                     .relative()
@@ -2888,26 +2999,37 @@ impl Render for ImmersiveStageView {
                         cx,
                     ))
                     // 3d. Cascading Right-Click TextContextMenu with Live Hover Preview
-                    .when_some(text_menu_clone.as_ref(), |stage, menu| {
+                    .when_some(self.text_menu.as_ref(), |stage, menu| {
+                        let (active_committed_fid, active_committed_vid) =
+                            match self.active_artist_font {
+                                Some((ref f, ref v)) => (f.as_str(), v.as_str()),
+                                None => (
+                                    self.committed_font_id.as_str(),
+                                    self.committed_variant_id.as_str(),
+                                ),
+                            };
                         stage.child(render_text_context_menu(
                             menu,
                             self.hero_scale,
                             self.hero_align,
                             &track.artist,
-                            &active_committed_fid,
-                            &active_committed_vid,
-                            &deleted_fonts_clone,
+                            active_committed_fid,
+                            active_committed_vid,
+                            &self.deleted_fonts,
                             vw,
                             vh,
                             cx,
                         ))
                     })
                     // 3e. Right-Click Stage Photo Context Menu (Default Photo / Delete Permanently)
-                    .when_some(photo_menu_clone.as_ref(), |stage, menu| {
+                    .when_some(self.photo_menu.as_ref(), |stage, menu| {
+                        let current_photo_rel = self.current_photo_rel();
+                        let is_default_photo = current_photo_rel.is_some()
+                            && current_photo_rel == self.saved_default_photo;
                         stage.child(render_photo_context_menu(
                             menu,
                             &track.artist,
-                            has_photo,
+                            current_photo_rel.as_deref(),
                             is_default_photo,
                             vw,
                             vh,
@@ -2974,7 +3096,7 @@ impl Render for ImmersiveStageView {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.quitting.store(true, Ordering::SeqCst);
+                                    this.quitting.store(true, Ordering::Relaxed);
                                     cx.quit();
                                 }),
                             )
@@ -2986,7 +3108,7 @@ impl Render for ImmersiveStageView {
                 root.child(render_options_drawer(self, cx))
             })
             // Layer 7: Active Management Modal (Folders / Last.fm / Tag Editor / Hotkeys)
-            .when_some(active_modal_clone.as_ref(), |root, modal| {
+            .when_some(self.active_modal.as_ref(), |root, modal| {
                 root.child(render_active_modal(self, modal, cx))
             })
             // Floating Non-Blocking Library Scan Progress Indicator
@@ -3061,20 +3183,8 @@ fn render_empty_or_ready_state(has_library_tracks: bool) -> impl IntoElement {
         )
 }
 
-trait OptionReplaceExt<T> {
-    fn replace_or_clear(&mut self, next: Option<T>) -> Option<T>;
-}
-
-impl<T> OptionReplaceExt<T> for Option<T> {
-    fn replace_or_clear(&mut self, next: Option<T>) -> Option<T> {
-        let old = self.take();
-        *self = next;
-        old
-    }
-}
-
 fn decode_bgra_render_image(path: &Path) -> Option<Arc<RenderImage>> {
-    let dyn_img = image::open(path).ok()?;
+    let dyn_img = palette::decode_bounded_image(path, 2048)?;
     let mut rgba = dyn_img.to_rgba8();
     for px in rgba.chunks_exact_mut(4) {
         px.swap(0, 2);

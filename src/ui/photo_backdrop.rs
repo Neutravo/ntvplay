@@ -121,57 +121,58 @@ pub fn evaluate_strobe_envelope(elapsed_ms: Option<f32>) -> (f32, f32, f32, f32)
 }
 
 pub fn render_photo_backdrop(state: &PhotoTransitionState) -> impl IntoElement {
-    let displayed = state.displayed.clone();
-    let outgoing = state.outgoing.clone();
     let elapsed_ms = state
         .transition_started_at
         .map(|t| t.elapsed().as_secs_f32() * 1000.0);
     let (in_alpha, in_scale, out_alpha, flash_alpha) = evaluate_strobe_envelope(elapsed_ms);
 
-    let out_for_canvas = outgoing.clone();
-    let in_for_canvas = displayed.clone();
-
     div()
         .absolute()
         .inset_0()
         // Outgoing photo layer during Stage Strobe Cut
-        .when(out_for_canvas.is_some() && out_alpha > 0.005, |root| {
-            let img = out_for_canvas.clone().unwrap();
-            root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .opacity(out_alpha)
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _| {
-                                paint_stage_photo(window, bounds, img.clone(), 1.0);
-                            },
-                        )
-                        .size_full(),
-                    ),
-            )
-        })
+        .when_some(
+            state.outgoing.as_ref().filter(|_| out_alpha > 0.005),
+            |root, img| {
+                let img = Arc::clone(img);
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(out_alpha)
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    paint_stage_photo(window, bounds, Arc::clone(&img), 1.0);
+                                },
+                            )
+                            .size_full(),
+                        ),
+                )
+            },
+        )
         // Incoming / active photo layer
-        .when(in_for_canvas.is_some() && in_alpha > 0.005, |root| {
-            let img = in_for_canvas.clone().unwrap();
-            root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .opacity(in_alpha)
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _| {
-                                paint_stage_photo(window, bounds, img.clone(), in_scale);
-                            },
-                        )
-                        .size_full(),
-                    ),
-            )
-        })
+        .when_some(
+            state.displayed.as_ref().filter(|_| in_alpha > 0.005),
+            |root, img| {
+                let img = Arc::clone(img);
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(in_alpha)
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    paint_stage_photo(window, bounds, Arc::clone(&img), in_scale);
+                                },
+                            )
+                            .size_full(),
+                        ),
+                )
+            },
+        )
         // Stage Strobe Cut bright flash burst
         .when(flash_alpha > 0.004, |root| {
             root.child(

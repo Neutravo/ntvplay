@@ -1,16 +1,25 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use image::ImageFormat;
 use reqwest::blocking::Client;
+use reqwest::redirect::Policy;
+use reqwest::Url;
 use serde_json::Value;
 
-const USER_AGENT: &str = "music-player-gpui/0.1 (https://github.com/neutravo/music-player)";
+const USER_AGENT: &str = "ntvplay/0.1 (https://github.com/Neutravo/ntvplay)";
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 const MAX_INITIAL_ONLINE_PHOTOS: usize = 5;
+const MAX_REMOTE_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+static SHARED_PHOTO_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 
 /// Configurable artist/album photo repository:
 /// - `primary_root` defaults to `<program_root>/pics` or any user-chosen custom folder
@@ -71,29 +80,42 @@ impl PhotoRepository {
 
     /// Resolves a relative photo identifier (`"Artist/pic.jpg"` or `"Artist/Album/pic.jpg"`)
     /// to an actual readable file on disk, checking `staging_root` first and `primary_root` second.
+    /// Rejects path traversal, drive prefixes, and symlinks escaping the photo roots.
     pub fn resolve_photo_file(&self, rel_path: &str) -> Option<PathBuf> {
-        let trimmed = rel_path.trim().trim_start_matches('/');
-        if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\\') {
-            return None;
-        }
-        let staged = self.staging_root.join(trimmed);
-        if is_image_file(&staged) {
+        let rel = validate_relative_photo_path(rel_path)?;
+        if let Some(staged) = resolve_safe_file_under(&self.staging_root, &rel) {
             return Some(staged);
         }
-        let primary = self.current_root().join(trimmed);
-        if is_image_file(&primary) {
-            return Some(primary);
-        }
-        None
+        let primary = self.current_root();
+        resolve_safe_file_under(&primary, &rel)
     }
 
     /// Permanently deletes a photo directly from disk without moving it to the Recycle Bin / Trash.
+    /// Respects `live_writes_enabled`: when false, only staged photos may be deleted and
+    /// `primary_root` remains strictly read-only.
     pub fn delete_photo_permanently(&self, rel_path: &str) -> Result<PathBuf, String> {
-        let path = self
-            .resolve_photo_file(rel_path)
-            .ok_or_else(|| "Photo file not found on disk".to_string())?;
-        fs::remove_file(&path).map_err(|e| format!("Failed to delete photo: {e}"))?;
-        Ok(path)
+        let rel = validate_relative_photo_path(rel_path)
+            .ok_or_else(|| "Invalid photo path".to_string())?;
+
+        let target = if let Some(staged) = resolve_safe_file_under(&self.staging_root, &rel) {
+            staged
+        } else if self.live_writes_enabled() {
+            let primary = self.current_root();
+            resolve_safe_file_under(&primary, &rel)
+                .ok_or_else(|| "Photo file not found on disk".to_string())?
+        } else {
+            return Err(
+                "Primary photo folder is read-only; cannot delete non-staged photo".to_string(),
+            );
+        };
+
+        let meta = fs::symlink_metadata(&target)
+            .map_err(|e| format!("Failed to inspect photo before delete: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Refusing to delete non-regular file or symlink".to_string());
+        }
+        fs::remove_file(&target).map_err(|e| format!("Failed to delete photo: {e}"))?;
+        Ok(target)
     }
 
     pub fn find_album_photos(&self, artist: &str, album: &str) -> Vec<String> {
@@ -142,7 +164,9 @@ impl PhotoRepository {
         }
 
         let write_root = self.active_write_root();
-        let artist_dir = resolve_or_create_artist_dir(&write_root, &safe_name);
+        let Ok(artist_dir) = resolve_or_create_artist_dir(&write_root, &safe_name) else {
+            return self.find_artist_photos(trimmed);
+        };
         let Ok(client) = build_client() else {
             return self.find_artist_photos(trimmed);
         };
@@ -192,11 +216,11 @@ impl PhotoRepository {
             .unwrap_or(0);
 
         let write_root = self.active_write_root();
-        let artist_dir = resolve_or_create_artist_dir(&write_root, &safe_name);
+        let artist_dir = resolve_or_create_artist_dir(&write_root, &safe_name)?;
         if let Some(raw_album) = album {
             let safe_album = sanitize_artist_name(raw_album);
             if !safe_album.is_empty() && !safe_album.eq_ignore_ascii_case("Unknown Album") {
-                let album_dir = resolve_or_create_artist_dir(&artist_dir, &safe_album);
+                let album_dir = resolve_or_create_artist_dir(&artist_dir, &safe_album)?;
                 let dest = album_dir.join(format!("custom_{ts}.{ext}"));
                 fs::copy(src, &dest).map_err(|e| format!("Failed to copy album photo: {e}"))?;
                 return Ok(self.find_album_photos(artist, raw_album));
@@ -221,12 +245,138 @@ fn merge_rel_lists(primary: Vec<String>, secondary: Vec<String>) -> Vec<String> 
     out
 }
 
+fn is_allowed_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "api.deezer.com"
+            | "deezer.com"
+            | "dzcdn.net"
+            | "www.theaudiodb.com"
+            | "theaudiodb.com"
+            | "r2.theaudiodb.com"
+            | "musicbrainz.org"
+            | "www.wikidata.org"
+            | "commons.wikimedia.org"
+            | "upload.wikimedia.org"
+            | "wikimedia.org"
+    ) || h.ends_with(".dzcdn.net")
+        || h.ends_with(".deezer.com")
+        || h.ends_with(".theaudiodb.com")
+        || h.ends_with(".wikimedia.org")
+}
+
+pub(crate) fn is_allowed_remote_url(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return false;
+    }
+    url.host_str().is_some_and(is_allowed_host)
+}
+
+fn is_valid_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_qid(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('Q') else {
+        return false;
+    };
+    !rest.is_empty() && rest.len() <= 16 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn validate_relative_photo_path(rel_path: &str) -> Option<PathBuf> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    let mut count = 0usize;
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() || s == "." || s == ".." || s.contains(':') {
+                    return None;
+                }
+                normalized.push(seg);
+                count += 1;
+                if count > 3 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if count == 0 { None } else { Some(normalized) }
+}
+
+fn resolve_safe_file_under(root: &Path, rel: &Path) -> Option<PathBuf> {
+    if !root.is_dir() {
+        return None;
+    }
+    let canon_root = fs::canonicalize(root).ok()?;
+    let mut current = root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return None;
+        };
+        current.push(seg);
+        let meta = fs::symlink_metadata(&current).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    if !is_image_file(&current) {
+        return None;
+    }
+    let canon_target = fs::canonicalize(&current).ok()?;
+    if !canon_target.starts_with(&canon_root) {
+        return None;
+    }
+    Some(current)
+}
+
 fn build_client() -> Result<Client, String> {
-    Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+    SHARED_PHOTO_CLIENT
+        .get_or_init(|| {
+            let redirect_policy = Policy::custom(|attempt| {
+                if attempt.previous().len() >= MAX_REDIRECTS {
+                    attempt.error("Too many HTTP redirects")
+                } else if !is_allowed_remote_url(attempt.url()) {
+                    attempt.error("Blocked redirect to non-HTTPS or untrusted host")
+                } else {
+                    attempt.follow()
+                }
+            });
+            Client::builder()
+                .user_agent(USER_AGENT)
+                .timeout(Duration::from_secs(12))
+                .redirect(redirect_policy)
+                .build()
+                .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+        })
+        .clone()
 }
 
 pub fn sanitize_artist_name(artist: &str) -> String {
@@ -246,13 +396,30 @@ fn is_image_file(path: &Path) -> bool {
         && path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
-            .unwrap_or(false)
+            .is_some_and(|ext| IMAGE_EXTENSIONS.iter().any(|s| s.eq_ignore_ascii_case(ext)))
 }
 
 fn is_auto_filename(rel_path: &str) -> bool {
     let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);
     fname.starts_with("deezer") || fname.starts_with("audiodb_") || fname.starts_with("wikimedia")
+}
+
+fn is_regular_image_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| IMAGE_EXTENSIONS.iter().any(|s| s.eq_ignore_ascii_case(ext)))
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
 }
 
 pub fn find_local_artist_photos(photos_root: &Path, artist: &str) -> Vec<String> {
@@ -270,12 +437,12 @@ pub fn find_local_artist_photos(photos_root: &Path, artist: &str) -> Vec<String>
                 continue;
             };
 
-            if path.is_dir() && file_name.to_lowercase() == target_lower {
+            if is_non_symlink_dir(&path) && file_name.to_lowercase() == target_lower {
                 if let Ok(sub_entries) = fs::read_dir(&path) {
                     let mut sub_files: Vec<String> = sub_entries
                         .filter_map(|e| e.ok())
                         .map(|e| e.path())
-                        .filter(|p| is_image_file(p))
+                        .filter(|p| is_regular_image_file(p))
                         .filter_map(|p| {
                             p.file_name()
                                 .and_then(|n| n.to_str())
@@ -289,7 +456,7 @@ pub fn find_local_artist_photos(photos_root: &Path, artist: &str) -> Vec<String>
                     });
                     results.extend(sub_files);
                 }
-            } else if is_image_file(&path) {
+            } else if is_regular_image_file(&path) {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     if stem.to_lowercase() == target_lower {
                         results.push(file_name);
@@ -326,7 +493,7 @@ pub fn find_local_album_photos(photos_root: &Path, artist: &str, album: &str) ->
             else {
                 continue;
             };
-            if !artist_path.is_dir() || artist_dir_name.to_lowercase() != artist_lower {
+            if !is_non_symlink_dir(&artist_path) || artist_dir_name.to_lowercase() != artist_lower {
                 continue;
             }
             if let Ok(album_entries) = fs::read_dir(&artist_path) {
@@ -339,14 +506,16 @@ pub fn find_local_album_photos(photos_root: &Path, artist: &str, album: &str) ->
                     else {
                         continue;
                     };
-                    if !album_path.is_dir() || album_dir_name.to_lowercase() != album_lower {
+                    if !is_non_symlink_dir(&album_path)
+                        || album_dir_name.to_lowercase() != album_lower
+                    {
                         continue;
                     }
                     if let Ok(photo_entries) = fs::read_dir(&album_path) {
                         let mut files: Vec<String> = photo_entries
                             .filter_map(|e| e.ok())
                             .map(|e| e.path())
-                            .filter(|p| is_image_file(p))
+                            .filter(|p| is_regular_image_file(p))
                             .filter_map(|p| {
                                 p.file_name()
                                     .and_then(|n| n.to_str())
@@ -369,30 +538,47 @@ fn count_images_in_dir(dir: &Path) -> usize {
         .ok()
         .map(|rd| {
             rd.filter_map(|e| e.ok())
-                .filter(|e| is_image_file(&e.path()))
+                .filter(|e| is_regular_image_file(&e.path()))
                 .count()
         })
         .unwrap_or(0)
 }
 
-fn resolve_or_create_artist_dir(photos_root: &Path, safe_name: &str) -> PathBuf {
-    let _ = fs::create_dir_all(photos_root);
+fn resolve_or_create_artist_dir(photos_root: &Path, safe_name: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(photos_root).map_err(|e| format!("Failed to prepare photo root: {e}"))?;
+    let canon_root = fs::canonicalize(photos_root)
+        .map_err(|e| format!("Failed to canonicalize photo root: {e}"))?;
     let target_lower = safe_name.to_lowercase();
     if let Ok(entries) = fs::read_dir(photos_root) {
         for entry in entries.filter_map(|e| e.ok()) {
             let p = entry.path();
-            if p.is_dir() {
+            if is_non_symlink_dir(&p) {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                     if name.to_lowercase() == target_lower {
-                        return p;
+                        let canon_p = fs::canonicalize(&p)
+                            .map_err(|e| format!("Invalid photo directory: {e}"))?;
+                        if canon_p.starts_with(&canon_root) {
+                            return Ok(p);
+                        }
+                        return Err("Refusing to write outside photo root".to_string());
                     }
                 }
             }
         }
     }
     let dir = photos_root.join(safe_name);
-    let _ = fs::create_dir_all(&dir);
-    dir
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to write into symlinked photo directory".to_string());
+        }
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create photo directory: {e}"))?;
+    let canon_dir =
+        fs::canonicalize(&dir).map_err(|e| format!("Failed to canonicalize photo dir: {e}"))?;
+    if !canon_dir.starts_with(&canon_root) {
+        return Err("Photo directory escaped photo root".to_string());
+    }
+    Ok(dir)
 }
 
 fn fetch_from_deezer(client: &Client, artist: &str, artist_dir: &Path) -> Result<(), String> {
@@ -473,9 +659,14 @@ fn fetch_from_audiodb(
         }
         if let Some(url) = first.get(field).and_then(|v| v.as_str()) {
             let trimmed = url.trim();
-            if trimmed.starts_with("http") {
+            let upgraded = if let Some(rest) = trimmed.strip_prefix("http://") {
+                format!("https://{rest}")
+            } else {
+                trimmed.to_string()
+            };
+            if upgraded.starts_with("https://") {
                 let dest = artist_dir.join(filename);
-                if dest.is_file() || download_image_to(client, trimmed, &dest).is_ok() {
+                if dest.is_file() || download_image_to(client, &upgraded, &dest).is_ok() {
                     saved += 1;
                 }
             }
@@ -600,7 +791,8 @@ fn fetch_from_wikimedia(client: &Client, artist: &str, artist_dir: &Path) -> Res
     let mbid = mb_artist
         .get("id")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing MBID".to_string())?;
+        .filter(|id| is_valid_uuid(id))
+        .ok_or_else(|| "Missing or invalid MBID".to_string())?;
 
     let mb_rel: Value = client
         .get(format!("https://musicbrainz.org/ws/2/artist/{mbid}"))
@@ -628,7 +820,7 @@ fn fetch_from_wikimedia(client: &Client, artist: &str, artist_dir: &Path) -> Res
     let qid = wikidata_url
         .rsplit('/')
         .next()
-        .filter(|q| q.starts_with('Q'))
+        .filter(|q| is_valid_qid(q))
         .ok_or_else(|| "Invalid Wikidata QID".to_string())?;
 
     let wd_json: Value = client
@@ -661,15 +853,66 @@ fn fetch_from_wikimedia(client: &Client, artist: &str, artist_dir: &Path) -> Res
 }
 
 fn download_image_to(client: &Client, url: &str, dest: &Path) -> Result<(), String> {
-    let resp = client.get(url).send().map_err(|e| e.to_string())?;
+    let parsed = Url::parse(url).map_err(|e| format!("Invalid image URL: {e}"))?;
+    if !is_allowed_remote_url(&parsed) {
+        return Err("Refusing to download image from untrusted or non-HTTPS URL".to_string());
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "Invalid image destination path".to_string())?;
+    if !is_non_symlink_dir(parent) {
+        return Err("Refusing to write image into symlinked or missing directory".to_string());
+    }
+
+    let resp = client.get(parsed).send().map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let bytes = resp.bytes().map_err(|e| e.to_string())?;
+    if !is_allowed_remote_url(resp.url()) {
+        return Err("Blocked redirected image from untrusted host".to_string());
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_REMOTE_IMAGE_BYTES as u64 {
+            return Err("Remote image exceeds maximum allowed size (15 MiB)".to_string());
+        }
+    }
+
+    let mut bytes = Vec::new();
+    resp.take((MAX_REMOTE_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
     if bytes.len() < 2048 {
         return Err("Image too small".to_string());
     }
-    fs::write(dest, &bytes).map_err(|e| e.to_string())
+    if bytes.len() > MAX_REMOTE_IMAGE_BYTES {
+        return Err("Remote image exceeds maximum allowed size (15 MiB)".to_string());
+    }
+
+    let format = image::guess_format(&bytes)
+        .map_err(|_| "Downloaded file is not a recognized image".to_string())?;
+    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) {
+        return Err(format!("Unsupported remote image format: {format:?}"));
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".tmp_{}_{}_{}",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("photo"),
+        std::process::id(),
+        ts
+    );
+    let tmp_path = parent.join(tmp_name);
+    fs::write(&tmp_path, &bytes).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 fn percent_encode_component(s: &str) -> String {
@@ -679,7 +922,9 @@ fn percent_encode_component(s: &str) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char);
             }
-            other => out.push_str(&format!("%{:02X}", other)),
+            other => {
+                let _ = write!(out, "%{other:02X}");
+            }
         }
     }
     out
@@ -726,6 +971,70 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert_eq!(stage_files.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_traversal_windows_drives_symlinks_and_readonly_deletes() {
+        let tmp = std::env::temp_dir().join("ntvplay_test_photo_security");
+        let _ = fs::remove_dir_all(&tmp);
+        let ro_dir = tmp.join("readonly_pics");
+        let stage_dir = tmp.join("staging_pics");
+        let outside_dir = tmp.join("outside_secret");
+        fs::create_dir_all(ro_dir.join("Band")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(ro_dir.join("Band/cover.jpg"), b"primary_img").unwrap();
+        fs::write(outside_dir.join("secret.jpg"), b"do_not_touch").unwrap();
+
+        let repo = PhotoRepository::new(ro_dir.clone(), stage_dir.clone());
+
+        // Path traversal, leading slash, Windows drive, NUL, and backslashes must be rejected
+        for bad in [
+            "../outside_secret/secret.jpg",
+            "Band/../../outside_secret/secret.jpg",
+            "/etc/passwd.jpg",
+            "C:/Windows/System32/test.jpg",
+            "Band\\cover.jpg",
+            "Band/cov\0er.jpg",
+        ] {
+            assert!(
+                validate_relative_photo_path(bad).is_none(),
+                "Expected `{bad}` to be rejected"
+            );
+            assert!(repo.resolve_photo_file(bad).is_none());
+        }
+
+        // Read-only mode (live_writes_enabled = false) must refuse deleting primary_root photos
+        assert!(repo.delete_photo_permanently("Band/cover.jpg").is_err());
+        assert!(ro_dir.join("Band/cover.jpg").is_file());
+
+        // Symlink escaping primary_root must be rejected for read and delete
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, ro_dir.join("LinkedBand")).unwrap();
+            assert!(repo.resolve_photo_file("LinkedBand/secret.jpg").is_none());
+            repo.set_live_writes_enabled(true);
+            assert!(repo.delete_photo_permanently("LinkedBand/secret.jpg").is_err());
+            assert!(outside_dir.join("secret.jpg").is_file());
+        }
+
+        // Remote URL allowlist checks
+        assert!(is_allowed_remote_url(
+            &Url::parse("https://e-cdns-images.dzcdn.net/images/artist/abc/1000x1000.jpg").unwrap()
+        ));
+        assert!(is_allowed_remote_url(
+            &Url::parse("https://upload.wikimedia.org/wikipedia/commons/a/ab/Photo.jpg").unwrap()
+        ));
+        assert!(!is_allowed_remote_url(
+            &Url::parse("http://www.theaudiodb.com/images/media/artist/thumb/x.jpg").unwrap()
+        ));
+        assert!(!is_allowed_remote_url(
+            &Url::parse("https://evil.example.com/photo.jpg").unwrap()
+        ));
+        assert!(!is_allowed_remote_url(
+            &Url::parse("https://127.0.0.1/photo.jpg").unwrap()
+        ));
 
         let _ = fs::remove_dir_all(&tmp);
     }

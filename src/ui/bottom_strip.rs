@@ -52,7 +52,7 @@ pub fn format_thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (idx, ch) in s.chars().enumerate() {
-        if idx > 0 && (s.len() - idx) % 3 == 0 {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -246,8 +246,7 @@ pub fn render_bottom_strip(
                         // 2) ALBUM: n1 PLAYS (#n2)
                         // 3) ARTIST: n1 PLAYS (#n2)
                         // Highlighted in #00FF00 (Top 25..11) and #FFFB00 (Top 10..1)
-                        .when(has_lastfm_stats, |row| {
-                            let info = lastfm_info.unwrap();
+                        .when_some(lastfm_info.filter(|_| has_lastfm_stats), |row, info| {
                             let loved = info.user_loved;
                             row.child(
                                 div()

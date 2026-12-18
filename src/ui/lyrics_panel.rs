@@ -6,22 +6,16 @@ use crate::backend::lyrics::TrackLyrics;
 use crate::fonts::UI_FONT_FAMILY;
 use crate::ui::stage::ImmersiveStageView;
 
-/// Determines the currently active synced `.lrc` line index for `position_secs`.
+/// Determines the currently active synced `.lrc` line index for `position_secs` in O(log N).
 pub fn active_synced_line_index(lyrics: &TrackLyrics, position_secs: f64) -> Option<usize> {
     if !lyrics.synced || lyrics.lines.is_empty() {
         return None;
     }
-    let mut active = None;
-    for (idx, line) in lyrics.lines.iter().enumerate() {
-        if let Some(ts) = line.time_secs {
-            if position_secs + 0.12 >= ts {
-                active = Some(idx);
-            } else {
-                break;
-            }
-        }
-    }
-    active
+    let threshold = position_secs + 0.12;
+    let part = lyrics
+        .lines
+        .partition_point(|line| line.time_secs.is_some_and(|ts| ts <= threshold));
+    part.checked_sub(1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -65,19 +59,18 @@ pub fn render_lyrics_panel(
             cx.stop_propagation();
         })
         .children(lyrics.lines.iter().enumerate().map(|(idx, line)| {
-            let text = if line.text.trim().is_empty() {
-                "\u{00A0}".to_string()
+            let text: SharedString = if line.text.trim().is_empty() {
+                SharedString::from("\u{00A0}")
             } else {
-                line.text.clone()
+                SharedString::from(line.text.clone())
             };
             let shadow_text = text.clone();
             let is_selected = norm_sel
-                .map(|(lo, hi)| idx >= lo && idx <= hi)
-                .unwrap_or(false);
+                .is_some_and(|(lo, hi)| idx >= lo && idx <= hi);
             let is_active_lrc = active_idx == Some(idx);
 
             div()
-                .id(SharedString::from(format!("lyric-line-{idx}")))
+                .id(("lyric-line", idx))
                 .relative()
                 .px(px(6.0))
                 .py(px(2.0))

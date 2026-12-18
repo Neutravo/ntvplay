@@ -1,9 +1,0 @@
-[Desktop Entry]
-Name=Music Player (GPUI)
-Comment=Immersive native GPU-accelerated local desktop music player (GPUI-CE + WGSL)
-Exec=/home/neutravo/Escritorio/scripts/music-player-gpui/target/release/music-player-gpui
-Icon=/home/neutravo/Escritorio/scripts/music-player-gpui/assets/icon.png
-Terminal=false
-Type=Application
-Categories=AudioVideo;Audio;Player;
-StartupWMClass=music-player-gpui

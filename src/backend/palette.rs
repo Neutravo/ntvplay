@@ -1,9 +1,29 @@
 use std::path::Path;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView};
+use image::{DynamicImage, ImageReader, Limits};
 
 use crate::gpu::smoke_renderer::SmokePalette;
+
+const MAX_IMAGE_DIM_LIMIT: u32 = 8192;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Decodes a local image with strict dimension and memory limits to guard against
+/// decompression bombs, then optionally downscales if either dimension exceeds `max_dim`.
+pub fn decode_bounded_image(path: &Path, max_dim: u32) -> Option<DynamicImage> {
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM_LIMIT);
+    limits.max_image_height = Some(MAX_IMAGE_DIM_LIMIT);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    if max_dim > 0 && (img.width() > max_dim || img.height() > max_dim) {
+        Some(img.resize(max_dim, max_dim, FilterType::Triangle))
+    } else {
+        Some(img)
+    }
+}
 
 /// Native Rust port of `src/utils/colorExtractor.ts` (12 hue buckets, diversity >= 42 deg,
 /// harmonious B&W cover fallback, plus accent & glow colors for bottom strip & progress bar).
@@ -33,9 +53,9 @@ impl Default for DynamicPalette {
 }
 
 pub fn extract_palette_from_file(path: &Path) -> DynamicPalette {
-    match image::open(path) {
-        Ok(img) => extract_palette_from_image(&img),
-        Err(_) => DynamicPalette::default(),
+    match decode_bounded_image(path, 512) {
+        Some(img) => extract_palette_from_image(&img),
+        None => DynamicPalette::default(),
     }
 }
 
@@ -55,7 +75,8 @@ pub fn extract_palette_from_image(img: &DynamicImage) -> DynamicPalette {
     let mut best_score = -1.0f64;
     let mut best_rgb = [148u8, 163, 255];
 
-    for (_, _, px) in thumb.pixels() {
+    let thumb_rgba = thumb.to_rgba8();
+    for px in thumb_rgba.pixels() {
         let [r, g, b, a] = px.0;
         if a < 180 {
             continue;
@@ -116,7 +137,7 @@ pub fn extract_palette_from_image(img: &DynamicImage) -> DynamicPalette {
             })
         })
         .collect();
-    ranked.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.sort_by(|a, b| b.weight.total_cmp(&a.weight));
 
     let mut picked: Vec<(f64, f64, f64)> = Vec::with_capacity(3);
     for cand in ranked {

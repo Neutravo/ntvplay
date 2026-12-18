@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 #[cfg(target_os = "linux")]
-use std::thread;
+use std::sync::{Mutex, OnceLock};
 #[cfg(target_os = "linux")]
+use std::thread;
 use std::time::Duration;
 
 use gpui::{
@@ -285,7 +286,7 @@ fn try_place_and_fullscreen_x11_window(pid: u32, mon: &PhysicalMonitor) -> bool 
         return false;
     };
 
-    let Some(win) = find_window_by_pid(&conn, root, atom_pid, pid, 3) else {
+    let Some(win) = find_app_x11_window(&conn, root, atom_pid, pid, 3) else {
         return false;
     };
 
@@ -325,7 +326,7 @@ fn try_enforce_fullscreen_only(pid: u32) -> bool {
     let Ok(atom_fs) = intern_atom(&conn, b"_NET_WM_STATE_FULLSCREEN") else {
         return false;
     };
-    let Some(win) = find_window_by_pid(&conn, root, atom_pid, pid, 3) else {
+    let Some(win) = find_app_x11_window(&conn, root, atom_pid, pid, 3) else {
         return false;
     };
     let _ = send_net_wm_state(&conn, root, win, atom_state, 1 /* ADD */, atom_fs);
@@ -370,7 +371,10 @@ fn send_net_wm_state<C: Connection>(
 }
 
 #[cfg(target_os = "linux")]
-fn find_window_by_pid<C: Connection>(
+static X11_VISIBILITY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn find_app_x11_window<C: Connection>(
     conn: &C,
     parent: xproto::Window,
     atom_pid: u32,
@@ -379,16 +383,47 @@ fn find_window_by_pid<C: Connection>(
 ) -> Option<xproto::Window> {
     let tree = conn.query_tree(parent).ok()?.reply().ok()?;
     for child in tree.children {
-        if window_has_pid(conn, child, atom_pid, target_pid) {
+        if window_has_pid(conn, child, atom_pid, target_pid)
+            && window_matches_app_class(conn, child)
+        {
             return Some(child);
         }
         if depth > 0 {
-            if let Some(found) = find_window_by_pid(conn, child, atom_pid, target_pid, depth - 1) {
+            if let Some(found) = find_app_x11_window(conn, child, atom_pid, target_pid, depth - 1) {
                 return Some(found);
             }
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn window_matches_app_class<C: Connection>(conn: &C, win: xproto::Window) -> bool {
+    let Ok(cookie) =
+        conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 128)
+    else {
+        return false;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return false;
+    };
+    reply
+        .value
+        .split(|&b| b == 0)
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| seg.eq_ignore_ascii_case(b"ntvplay"))
+}
+
+#[cfg(target_os = "linux")]
+fn has_app_x11_window() -> bool {
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return false;
+    };
+    let root = conn.setup().roots[screen_num].root;
+    let Ok(atom_pid) = intern_atom(&conn, b"_NET_WM_PID") else {
+        return false;
+    };
+    find_app_x11_window(&conn, root, atom_pid, std::process::id(), 3).is_some()
 }
 
 #[cfg(target_os = "linux")]
@@ -412,12 +447,17 @@ fn window_has_pid<C: Connection>(
 }
 
 /// Shows or hides our X11 window for system tray toggling / hide-on-close.
+/// Serialized via `X11_VISIBILITY_LOCK` so rapid tray clicks never race.
 #[cfg(target_os = "linux")]
 pub fn set_x11_window_visible(visible: bool, target_monitor: Option<PhysicalMonitor>) {
     let pid = std::process::id();
     thread::Builder::new()
         .name("x11-visibility".into())
         .spawn(move || {
+            let _guard = X11_VISIBILITY_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let Ok((conn, screen_num)) = x11rb::connect(None) else {
                 return;
             };
@@ -425,7 +465,7 @@ pub fn set_x11_window_visible(visible: bool, target_monitor: Option<PhysicalMoni
             let Ok(atom_pid) = intern_atom(&conn, b"_NET_WM_PID") else {
                 return;
             };
-            let Some(win) = find_window_by_pid(&conn, root, atom_pid, pid, 3) else {
+            let Some(win) = find_app_x11_window(&conn, root, atom_pid, pid, 3) else {
                 return;
             };
 
@@ -467,8 +507,11 @@ pub fn set_x11_window_visible(visible: bool, target_monitor: Option<PhysicalMoni
 pub fn hide_window_for_tray(window: &Window, target_monitor: Option<PhysicalMonitor>) {
     #[cfg(target_os = "linux")]
     {
-        let _ = window;
-        set_x11_window_visible(false, target_monitor);
+        if has_app_x11_window() {
+            set_x11_window_visible(false, target_monitor);
+        } else {
+            window.set_visible(false);
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -487,28 +530,41 @@ pub fn set_window_visible_by_handle(
 ) {
     #[cfg(target_os = "linux")]
     {
-        let _ = (window_handle, cx);
-        set_x11_window_visible(visible, target_monitor);
+        if has_app_x11_window() {
+            set_x11_window_visible(visible, target_monitor);
+            return;
+        }
     }
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = target_monitor;
-        let _ = window_handle.update(cx, |_, window, cx| {
-            window.set_visible(visible);
-            if visible {
+    let _ = target_monitor;
+    let _ = window_handle.update(cx, |_, window, _| {
+        window.set_visible(visible);
+    });
+    if visible {
+        // Defer activation to the next tick so `set_visible(true)` finishes mapping first.
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+            cx.update(|cx| {
                 cx.activate(true);
-                window.activate();
-            }
-        });
+                let _ = window_handle.update(cx, |_, window, _| {
+                    window.activate();
+                });
+            });
+        })
+        .detach();
     }
 }
 
-/// Reads the raw `XDND_DATA` selection property left on our X11 window by XDnD when
-/// Nemo/GTK sends `UTF8_STRING` or `text/plain` raw paths (which `gpui_ce_linux` drops
+/// Reads and consumes the raw `XDND_DATA` selection property left on our X11 window by XDnD
+/// when Nemo/GTK sends `UTF8_STRING` or `text/plain` raw paths (which `gpui_ce_linux` drops
 /// because `Url::parse` only accepts `file://` URIs).
 #[cfg(target_os = "linux")]
 pub fn read_x11_xdnd_fallback_paths() -> Vec<PathBuf> {
+    const CHUNK_WORDS: u32 = 4096; // 16 KiB per X11 GetProperty reply
+    const MAX_XDND_BYTES: usize = 1024 * 1024; // 1 MiB safety cap
+
     let pid = std::process::id();
     let Ok((conn, screen_num)) = x11rb::connect(None) else {
         return Vec::new();
@@ -520,16 +576,50 @@ pub fn read_x11_xdnd_fallback_paths() -> Vec<PathBuf> {
     let Ok(atom_xdnd_data) = intern_atom(&conn, b"XDND_DATA") else {
         return Vec::new();
     };
-    let Some(win) = find_window_by_pid(&conn, root, atom_pid, pid, 3) else {
+    let Some(win) = find_app_x11_window(&conn, root, atom_pid, pid, 3) else {
         return Vec::new();
     };
-    let Ok(cookie) = conn.get_property(false, win, atom_xdnd_data, AtomEnum::ANY, 0, 4096) else {
-        return Vec::new();
-    };
-    let Ok(reply) = cookie.reply() else {
-        return Vec::new();
-    };
-    let Ok(raw) = std::str::from_utf8(&reply.value) else {
+
+    let mut payload = Vec::new();
+    let mut offset_words: u32 = 0;
+    loop {
+        let Ok(cookie) = conn.get_property(
+            false,
+            win,
+            atom_xdnd_data,
+            AtomEnum::ANY,
+            offset_words,
+            CHUNK_WORDS,
+        ) else {
+            break;
+        };
+        let Ok(reply) = cookie.reply() else {
+            break;
+        };
+        if reply.value.is_empty() {
+            break;
+        }
+        let remaining_cap = MAX_XDND_BYTES.saturating_sub(payload.len());
+        if remaining_cap == 0 {
+            break;
+        }
+        let take = reply.value.len().min(remaining_cap);
+        payload.extend_from_slice(&reply.value[..take]);
+        if reply.bytes_after == 0 || payload.len() >= MAX_XDND_BYTES {
+            break;
+        }
+        let words_read = (reply.value.len() / 4) as u32;
+        if words_read == 0 {
+            break;
+        }
+        offset_words = offset_words.saturating_add(words_read);
+    }
+
+    // Always delete the consumed property so subsequent unsupported drops cannot replay old paths.
+    let _ = conn.delete_property(win, atom_xdnd_data);
+    let _ = conn.flush();
+
+    let Ok(raw) = std::str::from_utf8(&payload) else {
         return Vec::new();
     };
     parse_dropped_uri_or_path_lines(raw)
@@ -550,26 +640,33 @@ pub fn read_dropped_paths_fallback() -> Vec<PathBuf> {
     }
 }
 
-/// Parses both RFC 2396 `file://` URI lists (with UTF-8 percent-encoding) and plain
-/// filesystem paths sent by GTK/Nemo (`UTF8_STRING` / `text/plain`).
+/// Parses both RFC 2396 `file://` URI lists (with strict UTF-8 percent-encoding) and plain
+/// absolute filesystem paths sent by GTK/Nemo (`UTF8_STRING` / `text/plain`).
+/// Rejects remote hosts, relative paths, interior NUL bytes, and `..` traversal segments.
 #[cfg(any(target_os = "linux", test))]
 pub fn parse_dropped_uri_or_path_lines(raw: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for line in raw.lines() {
-        let trimmed = line.trim().trim_matches('\0');
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.contains('\0') {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("file://") {
-            let path_part = rest
-                .strip_prefix("localhost/")
-                .map(|s| format!("/{s}"))
-                .unwrap_or_else(|| rest.to_string());
-            let decoded = percent_decode_utf8(&path_part);
-            if !decoded.is_empty() {
+            let path_part = if let Some(after_local) = rest.strip_prefix("localhost/") {
+                format!("/{after_local}")
+            } else if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                // Reject non-local host URIs like `file://host/path` or relative paths
+                continue;
+            };
+            let Some(decoded) = percent_decode_utf8(&path_part) else {
+                continue;
+            };
+            if is_safe_dropped_abs_path(&decoded) {
                 out.push(PathBuf::from(decoded));
             }
-        } else if trimmed.starts_with('/') {
+        } else if is_safe_dropped_abs_path(trimmed) {
             out.push(PathBuf::from(trimmed));
         }
     }
@@ -577,22 +674,39 @@ pub fn parse_dropped_uri_or_path_lines(raw: &str) -> Vec<PathBuf> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn percent_decode_utf8(input: &str) -> String {
+fn is_safe_dropped_abs_path(path_str: &str) -> bool {
+    if !path_str.starts_with('/') || path_str.contains('\0') {
+        return false;
+    }
+    !Path::new(path_str)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn percent_decode_utf8(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((h << 4) | l);
+                let decoded_byte = (h << 4) | l;
+                if decoded_byte == 0 {
+                    return None;
+                }
+                out.push(decoded_byte);
                 i += 3;
                 continue;
             }
         }
+        if bytes[i] == 0 {
+            return None;
+        }
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -622,6 +736,19 @@ mod tests {
             parsed[1],
             PathBuf::from("/home/neutravo/Música/Tool/Schism.mp3")
         );
+    }
+
+    #[test]
+    fn rejects_remote_file_uris_nul_bytes_and_parent_traversal() {
+        let payload = "\
+file://evil.example.com/share/song.mp3
+file:///tmp/bad%00name.mp3
+file:///tmp/music/../../etc/passwd
+/tmp/music/../etc/passwd
+file://localhost/tmp/safe/track.flac
+";
+        let parsed = parse_dropped_uri_or_path_lines(payload);
+        assert_eq!(parsed, vec![PathBuf::from("/tmp/safe/track.flac")]);
     }
 
     #[test]

@@ -25,10 +25,17 @@ impl Default for HeroOffset {
 
 impl HeroOffset {
     pub fn clamped(self) -> Self {
-        Self {
-            x_vw: self.x_vw.clamp(-45.0, 60.0),
-            y_vh: self.y_vh.clamp(-42.0, 45.0),
-        }
+        let x = if self.x_vw.is_finite() {
+            self.x_vw.clamp(-45.0, 60.0)
+        } else {
+            0.0
+        };
+        let y = if self.y_vh.is_finite() {
+            self.y_vh.clamp(-42.0, 45.0)
+        } else {
+            0.0
+        };
+        Self { x_vw: x, y_vh: y }
     }
 
     pub fn serialize(self) -> String {
@@ -37,13 +44,9 @@ impl HeroOffset {
 
     pub fn deserialize(raw: &str) -> Option<Self> {
         let (x, y) = raw.split_once(',')?;
-        Some(
-            Self {
-                x_vw: x.trim().parse().ok()?,
-                y_vh: y.trim().parse().ok()?,
-            }
-            .clamped(),
-        )
+        let x_vw = x.trim().parse::<f32>().ok().filter(|v| v.is_finite())?;
+        let y_vh = y.trim().parse::<f32>().ok().filter(|v| v.is_finite())?;
+        Some(Self { x_vw, y_vh }.clamped())
     }
 }
 
@@ -88,6 +91,9 @@ impl HeroTextAlign {
 }
 
 pub fn clamp_hero_scale(scale: f32) -> f32 {
+    if !scale.is_finite() {
+        return 1.0;
+    }
     ((scale * 100.0).round() / 100.0).clamp(0.35, 2.20)
 }
 
@@ -232,5 +238,19 @@ mod tests {
 
         assert_eq!(clamp_hero_scale(0.1), 0.35);
         assert_eq!(clamp_hero_scale(3.0), 2.20);
+    }
+
+    #[test]
+    fn rejects_nan_and_inf_in_hero_offset_and_scale() {
+        assert!(HeroOffset::deserialize("NaN,0.0").is_none());
+        assert!(HeroOffset::deserialize("0.0,inf").is_none());
+        let sanitized = HeroOffset {
+            x_vw: f32::NAN,
+            y_vh: f32::INFINITY,
+        }
+        .clamped();
+        assert_eq!(sanitized, HeroOffset::default());
+        assert_eq!(clamp_hero_scale(f32::NAN), 1.0);
+        assert_eq!(clamp_hero_scale(f32::INFINITY), 1.0);
     }
 }

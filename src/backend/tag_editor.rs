@@ -2,15 +2,15 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
-use lofty::file::{FileType, TaggedFileExt};
+use lofty::file::TaggedFileExt;
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagExt, TagItem};
 
-use crate::backend::db::Database;
+use crate::backend::db::{BatchTrackMetadataUpdate, Database};
 use crate::backend::library;
 use crate::backend::models::{Track, TrackTagUpdate};
 
@@ -22,26 +22,58 @@ pub struct AlbumTagUpdateResult {
     pub cover_updated: bool,
 }
 
-fn load_or_create_tag(audio_path: &Path) -> Tag {
+fn load_or_create_tag(audio_path: &Path) -> Result<Tag, String> {
     let parse_opts = ParseOptions::new().parsing_mode(ParsingMode::Relaxed);
-    match Probe::open(audio_path).and_then(|p| p.options(parse_opts).read()) {
-        Ok(mut tagged_file) => {
-            let primary_type = tagged_file.primary_tag_type();
-            tagged_file
-                .remove(primary_type)
-                .unwrap_or_else(|| Tag::new(primary_type))
-        }
-        Err(_) => {
-            let file_type = Probe::open(audio_path)
-                .ok()
-                .and_then(|p| p.guess_file_type().ok())
-                .and_then(|p| p.file_type())
-                .unwrap_or_else(|| infer_file_type_from_ext(audio_path));
-            Tag::new(file_type.primary_tag_type())
-        }
-    }
+    let mut tagged_file = Probe::open(audio_path)
+        .and_then(|p| p.options(parse_opts).read())
+        .map_err(|e| {
+            format!(
+                "Failed to read existing tags from {}: {e}",
+                audio_path.display()
+            )
+        })?;
+    let primary_type = tagged_file.primary_tag_type();
+    Ok(tagged_file
+        .remove(primary_type)
+        .unwrap_or_else(|| Tag::new(primary_type)))
 }
 
+/// Saves a lofty `Tag` to `audio_path` atomically by writing to a temporary copy
+/// in the same directory and renaming over the original file only on success.
+fn save_tag_atomically(tag: &Tag, audio_path: &Path) -> Result<(), String> {
+    let parent = audio_path
+        .parent()
+        .ok_or_else(|| "Invalid audio file path (missing parent directory)".to_string())?;
+    let ext = audio_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("tmp");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".ntvplay_tag_tmp_{}_{nanos}.{ext}",
+        std::process::id()
+    ));
+
+    fs::copy(audio_path, &tmp_path)
+        .map_err(|e| format!("Failed to stage audio copy before tag write: {e}"))?;
+    if let Ok(meta) = fs::metadata(audio_path) {
+        let _ = fs::set_permissions(&tmp_path, meta.permissions());
+    }
+    if let Err(err) = tag.save_to_path(&tmp_path, WriteOptions::default()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write tags to staged file: {err}"));
+    }
+    if let Err(err) = fs::rename(&tmp_path, audio_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to replace audio file atomically: {err}"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_shared_album_fields(
     tag: &mut Tag,
     final_artist: &str,
@@ -180,9 +212,16 @@ pub fn write_track_tags(
         vec![existing.clone()]
     };
 
-    let mut updated_target: Option<Track> = None;
-    let mut updated_tracks: Vec<Track> = Vec::with_capacity(album_tracks.len());
-    let mut album_tracks_updated: usize = 0;
+    struct PendingTrackDbUpdate {
+        id: i64,
+        title: String,
+        track_number: Option<u32>,
+        disc_number: Option<u32>,
+        cover_id: Option<String>,
+        modified_at: i64,
+    }
+
+    let mut pending_db_updates: Vec<PendingTrackDbUpdate> = Vec::with_capacity(album_tracks.len());
 
     for tr in album_tracks {
         let is_target = tr.id == existing.id;
@@ -190,7 +229,16 @@ pub fn write_track_tags(
         let mut modified_at = tr.modified_at;
 
         if audio_path.is_file() {
-            let mut tag = load_or_create_tag(audio_path);
+            let mut tag = match load_or_create_tag(audio_path) {
+                Ok(t) => t,
+                Err(err) => {
+                    if is_target {
+                        return Err(err);
+                    }
+                    eprintln!("Skipping sibling track tag update ({}): {err}", tr.path);
+                    continue;
+                }
+            };
             if is_target {
                 tag.set_title(title.to_string());
                 match valid_track_num {
@@ -213,9 +261,12 @@ pub fn write_track_tags(
                 new_cover.as_ref(),
             );
 
-            let save_res = tag.save_to_path(audio_path, WriteOptions::default());
-            if is_target {
-                save_res.map_err(|e| format!("Failed to save tags to file: {e}"))?;
+            if let Err(err) = save_tag_atomically(&tag, audio_path) {
+                if is_target {
+                    return Err(err);
+                }
+                eprintln!("Skipping sibling track DB update ({}): {err}", tr.path);
+                continue;
             }
             if let Ok(meta) = fs::metadata(audio_path) {
                 if let Ok(mod_time) = meta.modified() {
@@ -226,9 +277,15 @@ pub fn write_track_tags(
             }
         } else if is_target {
             return Err("Audio file no longer exists on disk".to_string());
+        } else {
+            continue;
         }
 
-        let row_title = if is_target { title } else { tr.title.as_str() };
+        let row_title = if is_target {
+            title.to_string()
+        } else {
+            tr.title.clone()
+        };
         let row_track_num = if is_target {
             valid_track_num
         } else {
@@ -241,37 +298,46 @@ pub fn write_track_tags(
         };
         let row_cover_id = new_cover
             .as_ref()
-            .map(|(_, _, cid)| cid.as_str())
-            .or(tr.cover_id.as_deref());
+            .map(|(_, _, cid)| cid.clone())
+            .or_else(|| tr.cover_id.clone());
 
-        let saved = db
-            .update_track_metadata(
-                tr.id,
-                row_title,
-                final_artist,
-                final_album,
-                album_artist.as_deref(),
-                valid_year,
-                row_track_num,
-                row_disc_num,
-                genre.as_deref(),
-                location.as_deref(),
-                row_cover_id,
-                modified_at,
-            )
-            .map_err(|e| e.to_string())?;
-
-        if let Some(saved_tr) = saved {
-            album_tracks_updated += 1;
-            if is_target {
-                updated_target = Some(saved_tr.clone());
-            }
-            updated_tracks.push(saved_tr);
-        }
+        pending_db_updates.push(PendingTrackDbUpdate {
+            id: tr.id,
+            title: row_title,
+            track_number: row_track_num,
+            disc_number: row_disc_num,
+            cover_id: row_cover_id,
+            modified_at,
+        });
     }
 
-    let updated_track =
-        updated_target.ok_or_else(|| "Failed to reload updated track".to_string())?;
+    let db_rows: Vec<BatchTrackMetadataUpdate<'_>> = pending_db_updates
+        .iter()
+        .map(|u| BatchTrackMetadataUpdate {
+            id: u.id,
+            title: &u.title,
+            artist: final_artist,
+            album: final_album,
+            album_artist: album_artist.as_deref(),
+            year: valid_year,
+            track_number: u.track_number,
+            disc_number: u.disc_number,
+            genre: genre.as_deref(),
+            location: location.as_deref(),
+            cover_id: u.cover_id.as_deref(),
+            modified_at: u.modified_at,
+        })
+        .collect();
+
+    let updated_tracks = db
+        .batch_update_track_metadata(&db_rows)
+        .map_err(|e| e.to_string())?;
+    let album_tracks_updated = updated_tracks.len();
+    let updated_track = updated_tracks
+        .iter()
+        .find(|t| t.id == existing.id)
+        .cloned()
+        .ok_or_else(|| "Failed to reload updated track".to_string())?;
 
     Ok(AlbumTagUpdateResult {
         updated_track,
@@ -303,72 +369,63 @@ pub fn write_album_cover(
         .get_tracks_in_same_album(&target)
         .map_err(|e| e.to_string())?;
 
-    let parse_opts = ParseOptions::new().parsing_mode(ParsingMode::Relaxed);
-    let mut updated_tracks = Vec::with_capacity(album_tracks.len());
+    let mut written_covers: Vec<(i64, i64)> = Vec::with_capacity(album_tracks.len());
 
     for tr in album_tracks {
+        let is_target = tr.id == target.id;
         let audio_path = Path::new(&tr.path);
-        let mut modified_at = tr.modified_at;
+        if !audio_path.is_file() {
+            if is_target {
+                return Err("Audio file no longer exists on disk".to_string());
+            }
+            continue;
+        }
 
-        if audio_path.is_file() {
-            let mut tag = match Probe::open(audio_path).and_then(|p| p.options(parse_opts).read()) {
-                Ok(mut tagged_file) => {
-                    let primary_type = tagged_file.primary_tag_type();
-                    tagged_file
-                        .remove(primary_type)
-                        .unwrap_or_else(|| Tag::new(primary_type))
+        let mut tag = match load_or_create_tag(audio_path) {
+            Ok(t) => t,
+            Err(err) => {
+                if is_target {
+                    return Err(err);
                 }
-                Err(_) => {
-                    let file_type = Probe::open(audio_path)
-                        .ok()
-                        .and_then(|p| p.guess_file_type().ok())
-                        .and_then(|p| p.file_type())
-                        .unwrap_or_else(|| infer_file_type_from_ext(audio_path));
-                    Tag::new(file_type.primary_tag_type())
-                }
-            };
+                eprintln!("Skipping sibling track cover update ({}): {err}", tr.path);
+                continue;
+            }
+        };
 
-            let picture = Picture::new_unchecked(
-                PictureType::CoverFront,
-                Some(mime.clone()),
-                None,
-                bytes.clone(),
-            );
-            tag.remove_picture_type(PictureType::CoverFront);
-            tag.push_picture(picture);
+        let picture = Picture::new_unchecked(
+            PictureType::CoverFront,
+            Some(mime.clone()),
+            None,
+            bytes.clone(),
+        );
+        tag.remove_picture_type(PictureType::CoverFront);
+        tag.push_picture(picture);
 
-            if tag.save_to_path(audio_path, WriteOptions::default()).is_ok() {
-                modified_at = fs::metadata(audio_path)
+        match save_tag_atomically(&tag, audio_path) {
+            Ok(()) => {
+                let modified_at = fs::metadata(audio_path)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(tr.modified_at);
+                written_covers.push((tr.id, modified_at));
+            }
+            Err(err) => {
+                if is_target {
+                    return Err(err);
+                }
+                eprintln!("Skipping sibling track cover DB update ({}): {err}", tr.path);
             }
         }
-
-        if let Ok(Some(updated)) = db.update_track_cover(tr.id, &cached_id, modified_at) {
-            updated_tracks.push(updated);
-        }
     }
 
-    Ok(updated_tracks)
-}
-
-fn infer_file_type_from_ext(path: &Path) -> FileType {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "flac" => FileType::Flac,
-        "ogg" => FileType::Vorbis,
-        "opus" => FileType::Opus,
-        "m4a" | "alac" | "aac" | "mp4" => FileType::Mp4,
-        "wav" => FileType::Wav,
-        _ => FileType::Mpeg,
-    }
+    let db_updates: Vec<(i64, &str, i64)> = written_covers
+        .iter()
+        .map(|&(id, mtime)| (id, cached_id.as_str(), mtime))
+        .collect();
+    db.batch_update_track_covers(&db_updates)
+        .map_err(|e| e.to_string())
 }
 
 fn detect_image_mime(path: &Path, bytes: &[u8]) -> (MimeType, &'static str) {
@@ -517,5 +574,17 @@ mod tests {
         let _ = fs::remove_file(&wav2);
         let _ = fs::remove_file(&cover_png);
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn refuses_to_wipe_tags_when_audio_file_is_unreadable() {
+        let tmp = std::env::temp_dir().join("ntvplay_test_tag_editor_corrupt.mp3");
+        fs::write(&tmp, b"not a valid audio header at all").unwrap();
+        let res = load_or_create_tag(&tmp);
+        assert!(
+            res.is_err(),
+            "Unreadable file must return Err instead of creating an empty tag"
+        );
+        let _ = fs::remove_file(&tmp);
     }
 }

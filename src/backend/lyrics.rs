@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode};
@@ -6,6 +7,27 @@ use lofty::file::TaggedFileExt;
 use lofty::probe::Probe;
 use lofty::tag::ItemKey;
 use serde::{Deserialize, Serialize};
+
+const MAX_LYRICS_FILE_BYTES: usize = 512 * 1024;
+const MAX_LYRICS_LINES: usize = 4_000;
+const MAX_TIMESTAMPS_PER_LINE: usize = 32;
+const MAX_LYRIC_LINE_BYTES: usize = 2_048;
+
+fn read_bounded_utf8_file(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LYRICS_FILE_BYTES as u64 {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_LYRICS_FILE_BYTES as u64) as usize);
+    file.take((MAX_LYRICS_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_LYRICS_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -27,24 +49,20 @@ pub fn load_track_lyrics(audio_path: &str) -> Option<TrackLyrics> {
 
     for ext in ["lrc", "LRC"] {
         let candidate = path.with_extension(ext);
-        if candidate.is_file() {
-            if let Ok(content) = fs::read_to_string(&candidate) {
-                let parsed = parse_lyrics_text(&content, "lrc");
-                if !parsed.lines.is_empty() {
-                    return Some(parsed);
-                }
+        if let Some(content) = read_bounded_utf8_file(&candidate) {
+            let parsed = parse_lyrics_text(&content, "lrc");
+            if !parsed.lines.is_empty() {
+                return Some(parsed);
             }
         }
     }
 
     for ext in ["txt", "TXT"] {
         let candidate = path.with_extension(ext);
-        if candidate.is_file() {
-            if let Ok(content) = fs::read_to_string(&candidate) {
-                let parsed = parse_lyrics_text(&content, "txt");
-                if !parsed.lines.is_empty() {
-                    return Some(parsed);
-                }
+        if let Some(content) = read_bounded_utf8_file(&candidate) {
+            let parsed = parse_lyrics_text(&content, "txt");
+            if !parsed.lines.is_empty() {
+                return Some(parsed);
             }
         }
     }
@@ -53,7 +71,16 @@ pub fn load_track_lyrics(audio_path: &str) -> Option<TrackLyrics> {
     if let Ok(tagged) = Probe::open(path).and_then(|p| p.options(parse_opts).read()) {
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
             if let Some(raw) = tag.get_string(&ItemKey::Lyrics) {
-                let parsed = parse_lyrics_text(raw, "embedded");
+                let bounded_raw = if raw.len() > MAX_LYRICS_FILE_BYTES {
+                    let mut end = MAX_LYRICS_FILE_BYTES;
+                    while end > 0 && !raw.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    &raw[..end]
+                } else {
+                    raw
+                };
+                let parsed = parse_lyrics_text(bounded_raw, "embedded");
                 if !parsed.lines.is_empty() {
                     return Some(parsed);
                 }
@@ -74,19 +101,40 @@ pub fn parse_lyrics_text(raw: &str, source: &str) -> TrackLyrics {
             continue;
         }
 
-        let (timestamps, text) = extract_lrc_timestamps(trimmed);
+        let (timestamps, mut text) = extract_lrc_timestamps(trimmed);
+        if text.len() > MAX_LYRIC_LINE_BYTES {
+            let mut end = MAX_LYRIC_LINE_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
         if !timestamps.is_empty() {
             for ts in timestamps {
+                if timed_lines.len() >= MAX_LYRICS_LINES {
+                    break;
+                }
                 timed_lines.push(LyricsLine {
                     time_secs: Some(ts),
                     text: text.clone(),
                 });
             }
-        } else if !is_lrc_metadata_tag(trimmed) {
+        } else if !is_lrc_metadata_tag(trimmed) && plain_lines.len() < MAX_LYRICS_LINES {
+            let mut line_text = trimmed.to_string();
+            if line_text.len() > MAX_LYRIC_LINE_BYTES {
+                let mut end = MAX_LYRIC_LINE_BYTES;
+                while end > 0 && !line_text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                line_text.truncate(end);
+            }
             plain_lines.push(LyricsLine {
                 time_secs: None,
-                text: trimmed.to_string(),
+                text: line_text,
             });
+        }
+        if timed_lines.len() >= MAX_LYRICS_LINES && plain_lines.len() >= MAX_LYRICS_LINES {
+            break;
         }
     }
 
@@ -94,8 +142,7 @@ pub fn parse_lyrics_text(raw: &str, source: &str) -> TrackLyrics {
         timed_lines.sort_by(|a, b| {
             a.time_secs
                 .unwrap_or(0.0)
-                .partial_cmp(&b.time_secs.unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&b.time_secs.unwrap_or(0.0))
         });
         TrackLyrics {
             synced: true,
@@ -126,7 +173,7 @@ fn extract_lrc_timestamps(line: &str) -> (Vec<f64>, String) {
     let mut timestamps = Vec::new();
     let mut rest = line;
 
-    while rest.starts_with('[') {
+    while rest.starts_with('[') && timestamps.len() < MAX_TIMESTAMPS_PER_LINE {
         if let Some(end) = rest.find(']') {
             let tag = &rest[1..end];
             if let Some(secs) = parse_lrc_time(tag) {
@@ -145,7 +192,11 @@ fn parse_lrc_time(tag: &str) -> Option<f64> {
     let (min_str, sec_str) = tag.split_once(':')?;
     let mins: f64 = min_str.trim().parse().ok()?;
     let secs: f64 = sec_str.trim().parse().ok()?;
-    if mins >= 0.0 && secs >= 0.0 && secs < 60.0 {
+    if mins.is_finite()
+        && secs.is_finite()
+        && (0.0..10_000.0).contains(&mins)
+        && (0.0..60.0).contains(&secs)
+    {
         Some(mins * 60.0 + secs)
     } else {
         None
@@ -179,5 +230,22 @@ mod tests {
         assert!(!parsed.synced);
         assert_eq!(parsed.lines.len(), 2);
         assert_eq!(parsed.lines[1].text, "Second line");
+    }
+
+    #[test]
+    fn rejects_non_finite_timestamps_and_caps_lrc_amplification() {
+        let bad = "[inf:00]Infinity\n[NaN:10]Not a number\n[00:05.00]Valid\n";
+        let parsed = parse_lyrics_text(bad, "lrc");
+        assert!(parsed.synced);
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].text, "Valid");
+
+        let mut bomb = String::new();
+        for i in 0..100 {
+            bomb.push_str(&format!("[00:{:02}.00]", i % 60));
+        }
+        bomb.push_str("Chorus line");
+        let parsed_bomb = parse_lyrics_text(&bomb, "lrc");
+        assert_eq!(parsed_bomb.lines.len(), MAX_TIMESTAMPS_PER_LINE);
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::{AudioFile, TaggedFileExt};
@@ -38,8 +38,11 @@ const BATCH_SIZE: usize = 200;
 pub fn is_supported_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|ext| SUPPORTED_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
-        .unwrap_or(false)
+        .is_some_and(|ext| {
+            SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(ext))
+        })
 }
 
 pub fn scan_all_folders(
@@ -317,7 +320,7 @@ fn parse_single_track(
             let cached = folder_cover_cache
                 .entry(parent.to_path_buf())
                 .or_insert_with(|| find_and_cache_external_cover(parent, covers_dir));
-            cover_id = cached.clone();
+            cover_id.clone_from(cached);
         }
     }
 
@@ -342,37 +345,63 @@ fn parse_single_track(
 
 fn find_and_cache_external_cover(dir: &Path, covers_dir: &Path) -> Option<String> {
     let entries = fs::read_dir(dir).ok()?;
-    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+    let mut best: Option<(usize, PathBuf)> = None;
 
-    for entry in entries.filter_map(|e| e.ok()) {
+    for entry in entries.flatten() {
         let p = entry.path();
         if !p.is_file() {
             continue;
         }
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            let lower = name.to_ascii_lowercase();
-            if let Some(rank) = COVER_FILENAMES.iter().position(|&c| c == lower) {
-                candidates.push((rank, p));
+            if let Some(rank) = COVER_FILENAMES
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(name))
+            {
+                if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                    best = Some((rank, p));
+                }
             }
         }
     }
 
-    candidates.sort_by_key(|(rank, _)| *rank);
-    let (_, best_path) = candidates.first()?;
-    let bytes = fs::read(best_path).ok()?;
-    let ext = best_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "jpg".to_string());
-    let ext = match ext.as_str() {
-        "jpeg" | "jpg" => "jpg",
-        "png" => "png",
-        "webp" => "webp",
+    let (_, best_path) = best?;
+    let bytes = fs::read(&best_path).ok()?;
+    let ext = match best_path.extension().and_then(|e| e.to_str()) {
+        Some(e) if e.eq_ignore_ascii_case("png") => "png",
+        Some(e) if e.eq_ignore_ascii_case("webp") => "webp",
         _ => "jpg",
     };
 
     cache_cover_bytes(covers_dir, &bytes, ext).ok()
+}
+
+pub fn is_safe_cover_id(cover_id: &str) -> bool {
+    if cover_id.is_empty()
+        || cover_id.len() > 128
+        || cover_id.contains('/')
+        || cover_id.contains('\\')
+        || cover_id.contains('\0')
+        || cover_id.contains(':')
+        || cover_id.contains("..")
+    {
+        return false;
+    }
+    let path = Path::new(cover_id);
+    let mut comps = path.components();
+    let Some(std::path::Component::Normal(_)) = comps.next() else {
+        return false;
+    };
+    if comps.next().is_some() {
+        return false;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("webp")
+        })
 }
 
 pub fn cache_cover_bytes(covers_dir: &Path, bytes: &[u8], ext: &str) -> Result<String, String> {
@@ -380,7 +409,21 @@ pub fn cache_cover_bytes(covers_dir: &Path, bytes: &[u8], ext: &str) -> Result<S
     let cover_id = format!("{hash:016x}.{ext}");
     let dest = covers_dir.join(&cover_id);
     if !dest.exists() {
-        fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = covers_dir.join(format!(
+            ".tmp_{hash:016x}_{}_{nanos}.{ext}",
+            std::process::id()
+        ));
+        fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        if let Err(err) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            if !dest.exists() {
+                return Err(err.to_string());
+            }
+        }
     }
     Ok(cover_id)
 }
@@ -403,15 +446,15 @@ fn mime_to_ext(mime: Option<&MimeType>) -> &'static str {
 }
 
 fn parse_year_from_str(s: &str) -> Option<i32> {
-    let digits: String = s.chars().take(4).collect();
-    if digits.len() == 4 {
-        digits
-            .parse::<i32>()
-            .ok()
-            .filter(|&y| (1000..=3000).contains(&y))
-    } else {
-        None
+    let bytes = s.as_bytes().get(..4)?;
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
     }
+    std::str::from_utf8(bytes)
+        .ok()?
+        .parse::<i32>()
+        .ok()
+        .filter(|&y| (1000..=3000).contains(&y))
 }
 
 fn parse_replaygain_db(s: &str) -> Option<f64> {
@@ -460,4 +503,22 @@ fn extract_location_from_tag(tag: &lofty::tag::Tag) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_safe_cover_id_rejects_traversal_and_non_images() {
+        assert!(is_safe_cover_id("0123456789abcdef.jpg"));
+        assert!(is_safe_cover_id("cover_123.webp"));
+        assert!(!is_safe_cover_id(""));
+        assert!(!is_safe_cover_id("../secret.jpg"));
+        assert!(!is_safe_cover_id("sub/cover.jpg"));
+        assert!(!is_safe_cover_id("/etc/passwd.jpg"));
+        assert!(!is_safe_cover_id("C:cover.jpg"));
+        assert!(!is_safe_cover_id("cover.sh"));
+        assert!(!is_safe_cover_id("bad\0.png"));
+    }
 }
