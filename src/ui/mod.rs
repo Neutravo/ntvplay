@@ -1,0 +1,12 @@
+pub mod bottom_strip;
+pub mod dialogs;
+pub mod grouping;
+pub mod hero_block;
+pub mod lyrics_panel;
+pub mod modals;
+pub mod options_drawer;
+pub mod photo_backdrop;
+pub mod photo_context_menu;
+pub mod search_overlay;
+pub mod stage;
+pub mod text_context_menu;
